@@ -122,7 +122,9 @@ docker exec oink-builder bash -c 'cd /src && cargo build -p oink-ui --features c
   `~/.cache/oink/clipboard-files/`，再以指向本地真实路径的 `text/uri-list`
   发布，所以文件管理器/文档编辑器粘贴到的是实际文件而不是源机器路径。
   复制的 PNG 文件还会同时以 `image/png` 提供，可直接粘进 Word/LibreOffice。
-  单次选择最多预取 256 MiB。布局页右上角另有“刷新布局”按钮，可手动重新拉取组内当前排列。
+  单次选择最多预取 8 GiB；超过上限或传输失败时不会发布残缺的选择，日志里会
+  给出 `exceeds the size cap` / `could not be materialized` 警告。布局页右上角
+  另有“刷新布局”按钮，可手动重新拉取组内当前排列。
 - **托盘/菜单**：托盘提供图标与“显示 / 退出”菜单，没有 macOS/Windows 的完整原生菜单；
   COSMIC 需要在面板添加 Status Area applet 才能看到托盘图标。
 - **原生显示器写入**：布局同步只读；不会替用户修改 KWin/COSMIC 的显示器配置。

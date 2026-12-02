@@ -48,8 +48,11 @@ use crate::{
 /// side and is not advertised to peers.
 const MAX_CLIP_BYTES: u64 = 32 * 1024 * 1024;
 /// A received file selection is downloaded before it can be published as
-/// `text/uri-list`. Bound that eager work; larger selections stay unpublishable.
-const MAX_RECEIVED_BYTES: u64 = 256 * 1024 * 1024;
+/// `text/uri-list`, because Wayland has no lazy clipboard-file API. Bound that
+/// eager work per selection; anything larger stays unpublishable with a warning.
+/// 8 GiB covers ordinary archives and disk images while still keeping a stray
+/// huge copy from filling the cache disk.
+const MAX_RECEIVED_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 const TEXT_MIMES: &[&str] = &["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "STRING", "TEXT"];
 const HTML_MIMES: &[&str] = &["text/html", "text/html;charset=utf-8"];
@@ -723,57 +726,79 @@ fn materialize_received_files(spec: &mut NativeSpec) {
         return;
     }
     let mut total = 0_u64;
-    let mut failed: Option<std::path::PathBuf> = None;
+    let mut failed = false;
     for (index, entry) in entries.iter().enumerate() {
-        let Some(relative) = safe_relative(&entry.path) else { continue };
+        let Some(relative) = safe_relative(&entry.path) else {
+            warn!(path = %entry.path, "received clipboard file has an unsafe path");
+            failed = true;
+            break;
+        };
         let dest = root.join(&relative);
         if entry.is_dir {
-            let _ = std::fs::create_dir_all(&dest);
+            if std::fs::create_dir_all(&dest).is_err() {
+                failed = true;
+                break;
+            }
             continue;
         }
         let remaining = MAX_RECEIVED_BYTES.saturating_sub(total);
         if remaining == 0 {
-            failed = Some(relative);
+            warn!(
+                path = %entry.path,
+                cap = MAX_RECEIVED_BYTES,
+                "received clipboard selection exceeds the size cap"
+            );
+            failed = true;
             break;
         }
-        let Some(parent) = dest.parent() else { continue };
+        let Some(parent) = dest.parent() else {
+            failed = true;
+            break;
+        };
         if std::fs::create_dir_all(parent).is_err() {
-            failed = Some(relative);
+            failed = true;
             break;
         }
         let reader = match contents.open(index) {
             Ok(reader) => reader,
             Err(error) => {
                 warn!(index, path = %entry.path, %error, "received clipboard file open failed");
-                failed = Some(relative);
+                failed = true;
                 break;
             }
         };
         let Ok(mut file) = std::fs::File::create(&dest) else {
-            failed = Some(relative);
+            failed = true;
             break;
         };
         let mut limited = reader.take(remaining + 1);
         match std::io::copy(&mut limited, &mut file) {
             Ok(written) if written <= remaining => total += written,
-            _ => {
+            Ok(written) => {
+                warn!(
+                    path = %entry.path,
+                    written,
+                    remaining,
+                    "received clipboard file exceeds the size cap"
+                );
                 drop(file);
                 let _ = std::fs::remove_file(&dest);
-                failed = Some(relative);
+                failed = true;
+                break;
+            }
+            Err(error) => {
+                warn!(path = %entry.path, %error, "received clipboard file read failed");
+                drop(file);
+                let _ = std::fs::remove_file(&dest);
+                failed = true;
                 break;
             }
         }
     }
-    // A partially written directory must never look like a complete paste.
-    if let Some(failed) = failed.as_ref()
-        && let Some(top) = failed.components().next()
-    {
-        let target = root.join(top);
-        if target.is_dir() {
-            let _ = std::fs::remove_dir_all(target);
-        } else {
-            let _ = std::fs::remove_file(target);
-        }
+    // A partially written selection must never look like a complete paste:
+    // publish either every selected file or none of them.
+    if failed {
+        let _ = std::fs::remove_dir_all(&root);
     }
     for entry in &mut spec.files {
         if entry.local_path.is_some() || entry.path.contains('/') {
@@ -784,10 +809,15 @@ fn materialize_received_files(spec: &mut NativeSpec) {
             entry.local_path = Some(dest);
         }
     }
+    let materialized = spec.files.iter().filter(|entry| entry.local_path.is_some()).count();
+    if materialized == 0 {
+        let _ = std::fs::remove_dir_all(&root);
+        warn!(entries = entries.len(), "received clipboard files could not be materialized");
+    }
     debug!(
-        failed = ?failed,
-        materialized = spec.files.iter().filter(|entry| entry.local_path.is_some()).count(),
-        "received clipboard file materialization finished"
+        failed,
+        materialized,
+        total, "received clipboard file materialization finished"
     );
 }
 

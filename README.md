@@ -30,7 +30,7 @@ Oink is a peer-to-peer software KVM: one set of keyboard, mouse, clipboard and (
 | Multi-monitor pointer | EIS `ei_pointer_absolute` in compositor **global logical coordinates**; COSMIC advertises per-output regions (e.g. `0,0 1920×1080` + `1920,0 2560×1440`) | ✅ Tested on KDE and COSMIC |
 | Display enumeration | KDE `kscreen-doctor -j`, COSMIC `cosmic-randr list --kdl`, wlroots `wlr-randr --json`; 2 s polling; manual **Refresh layout** button | ✅ Tested |
 | Clipboard | Wayland `wlr-data-control` via `wl-clipboard-rs`: text, HTML, RTF, PNG, `text/uri-list` | ✅ Tested |
-| File clipboard | Remote files are downloaded to `~/.cache/oink/clipboard-files/` and published as **local** `text/uri-list` paths; copied PNG files are also offered as `image/png` | ✅ Tested popos → Debian |
+| File clipboard | Remote files are downloaded to `~/.cache/oink/clipboard-files/` and published as **local** `text/uri-list` paths; copied PNG files are also offered as `image/png`; selections up to 8 GiB (verified with a 556 MiB archive) | ✅ Tested both directions |
 | Pairing | Six-digit code flow, stale-revision refresh/retry after cancel or reconnect, live pairing events | ✅ Implemented |
 | System tray | StatusNotifierItem via libayatana-appindicator; menu **Show Oink / Quit Oink**; closing the window keeps sharing in the tray | ✅ Tested KDE and COSMIC |
 | Group / layout / routing | Upstream peer-to-peer group logic reused; live layout and device-card events fixed for the Linux shell | ✅ Tested |
@@ -122,7 +122,7 @@ Oink 是一个点对点软件 KVM：一套键盘、鼠标、剪贴板（在原�
 | 多显示器指针 | EIS `ei_pointer_absolute` 使用合成器**全局逻辑坐标**；COSMIC 会广告每个输出的区域（如 `0,0 1920×1080` + `1920,0 2560×1440`） | ✅ KDE/COSMIC 已验证 |
 | 显示器枚举 | KDE `kscreen-doctor -j`、COSMIC `cosmic-randr list --kdl`、wlroots `wlr-randr --json`；2 秒轮询；排列页有**刷新布局**按钮 | ✅ 已验证 |
 | 剪贴板 | Wayland `wlr-data-control`（`wl-clipboard-rs`）：文本、HTML、RTF、PNG、`text/uri-list` | ✅ 已验证 |
-| 文件剪贴板 | 远端文件会下载到 `~/.cache/oink/clipboard-files/`，再以**本地真实路径**的 `text/uri-list` 发布；复制的 PNG 还会额外提供 `image/png` | ✅ popos → Debian 已验证 |
+| 文件剪贴板 | 远端文件会下载到 `~/.cache/oink/clipboard-files/`，再以**本地真实路径**的 `text/uri-list` 发布；复制的 PNG 还会额外提供 `image/png`；单次选择最大 8 GiB（已用 556 MiB 压缩包验证） | ✅ 双向已验证 |
 | 配对 | 六位码流程；取消配对/重连后遇到 `StateChanged`/`StaleRevision` 自动刷新并用最新 revision 重试；配对事件实时推送 | ✅ 已实现 |
 | 系统托盘 | 通过 libayatana-appindicator 注册 StatusNotifierItem；菜单“显示 Oink / 退出 Oink”；关闭主窗口留在托盘继续共享 | ✅ KDE/COSMIC 已验证 |
 | 组网/布局/路由 | 复用上游点对点组逻辑；修复 Linux 外壳的实时布局与设备卡事件推送 | ✅ 已验证 |
