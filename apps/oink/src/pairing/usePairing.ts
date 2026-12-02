@@ -18,6 +18,8 @@ export interface PairSession {
 export interface PairDialogState {open:boolean;mode:'manual'|'pair';session:PairSession|null;key:number}
 const stableDevice = (p:Peer) => p.device;
 const errorText = (error:unknown) => error instanceof PairFailure ? pairProblemText(error.problem) : error instanceof ApiFailure ? problemText(error.problem.code) : error instanceof Error ? error.message : problemText('unavailable');
+/** A stale pairing revision after accept/cancel/reconnect: refresh and retry once. */
+const stalePair = (error:unknown) => error instanceof PairFailure && (error.problem.code===39 || error.problem.code===37);
 async function editBlock(device:string,blocked:boolean) {
   const result=await (blocked?api.block:api.unblock)(device);
   if(!('snapshot' in result))throw new Error(({0:tr('设备身份无效'),1:tr('无法保存屏蔽名单'),2:tr('屏蔽名单已达上限'),3:problemText('unavailable')})[result.code]??tr('无法更新屏蔽名单'));
@@ -115,11 +117,30 @@ export function usePairing(activeWindow = true) {
     },
     connect:async(p:Peer)=>{
       if(!p.compatible){toast({title:p.problem??tr('协议版本不兼容')});return;}
-      const existing=agent.get().pairings?.sessions.find(s=>(s.peer.verified?.device??s.peer.expected_id)===p.device && s.phase<7);
+      // A request from the peer may have arrived while the list was stale. A
+      // crossed outgoing pairing (both sides dial at once) is the usual reason
+      // "connect" appears to pair but never agrees; prefer the existing
+      // session when one exists.
+      await agent.query('pairings',pairingApi.pairings).catch(()=>{});
+      const existing=agent.get().pairings?.sessions.find(s=>(s.peer.verified?.device??s.peer.expected_id)===p.device && s.phase<7 && !s.terminal);
       if(existing){openPair(existing.id,p,'nearby');return;}
       await start(p,{type:'nearby_device',device:p.device},'nearby');
     },
-    accept:(req:IncomingRequest)=>{dismissed.current.delete(req.id);void run(async()=>{openPair(req.id,req,'request',req);if(!agent.get().pairings?.sessions.some(s=>s.id===req.id&&s.phase===2))await pairingApi.accept(req.id,req.revision);await agent.query('pairings',pairingApi.pairings);}).catch(error=>setTerminal({id:req.id,status:'failed',reason:errorText(error)}));},
+    accept:(req:IncomingRequest)=>{dismissed.current.delete(req.id);void run(async()=>{
+      openPair(req.id,req,'request',req);
+      if(!agent.get().pairings?.sessions.some(s=>s.id===req.id&&s.phase===2)){
+        try{await pairingApi.accept(req.id,req.revision);}
+        catch(error){
+          if(!stalePair(error))throw error;
+          await agent.query('pairings',pairingApi.pairings);
+          if(agent.get().pairings?.sessions.some(s=>s.id===req.id&&s.phase===2))return;
+          const current=agent.get().pairings?.requests.find(r=>r.id===req.id);
+          if(!current)throw error;
+          await pairingApi.accept(req.id,current.revision);
+        }
+      }
+      await agent.query('pairings',pairingApi.pairings);
+    }).catch(error=>setTerminal({id:req.id,status:'failed',reason:errorText(error)}));},
     reject:async(req:IncomingRequest)=>{try{await run(async()=>{if(agent.get().pairings?.sessions.some(s=>s.id===req.id&&s.phase===2))await pairingApi.cancel(req.id,req.revision);else await pairingApi.decline(req.id,req.revision);});}catch(error){toast({title:tr('无法拒绝请求'),description:errorText(error)});}},
     block:async(p:Peer)=>{await run(()=>editBlock(stableDevice(p),true));toast({title:tr('已屏蔽 {0}', p.name),description:tr('它的配对请求会被自动拒绝，也不会出现在附近设备中'),action:{label:tr('撤销'),onClick:()=>{void run(()=>editBlock(stableDevice(p),false)).catch(()=>agent.fail('persistence_failed'));}}});},
     unblock:async(p:Peer)=>{await run(()=>editBlock(stableDevice(p),false));},
@@ -129,7 +150,16 @@ export function usePairing(activeWindow = true) {
     submit:async(code:string)=>{
       const session=agent.get().pairings?.sessions.find(p=>p.id===dialog.session?.pairId);if(!session||session.phase!==2||submitting)return;
       setSubmitting(true);
-      try {await run(()=>pairingApi.submit(session.id,session.revision,4-session.attempts_left,code));}
+      try {
+        try {await run(()=>pairingApi.submit(session.id,session.revision,4-session.attempts_left,code));}
+        catch(error){
+          if(!stalePair(error))throw error;
+          await agent.query('pairings',pairingApi.pairings);
+          const current=agent.get().pairings?.sessions.find(p=>p.id===session.id&&p.phase===2);
+          if(!current)throw error;
+          await run(()=>pairingApi.submit(current.id,current.revision,4-current.attempts_left,code));
+        }
+      }
       catch(error){setTerminal({id:session.id,status:'failed',reason:errorText(error)});setSubmitting(false);}
     },
     cancel:async()=>{

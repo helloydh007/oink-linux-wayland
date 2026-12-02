@@ -44,6 +44,10 @@ objc2-core-services = { version = "0.3", default-features = false, features = ["
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard", "NSPasteboardItem", "NSImageRep", "NSStringDrawing", "NSAttributedString", "NSBitmapImageRep", "block2", "NSApplication", "NSResponder", "NSView", "NSWindow", "NSPanel", "NSColor", "NSGraphics", "NSScreen", "NSEvent", "NSImage", "NSWorkspace", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSFilePromiseProvider", "NSFilePromiseReceiver", "NSRunningApplication", "objc2-core-foundation", "objc2-core-graphics"] }
 
 
+# Wayland clipboard: wlr/ext data-control watcher and background server.
+[target.'cfg(not(any(target_os = "macos", windows)))'.dependencies]
+wl-clipboard-rs = "0.9.5"
+
 [target.'cfg(windows)'.dependencies]
 # Shell's native .url serializer writes a bounded temporary file.
 tempfile = "3"

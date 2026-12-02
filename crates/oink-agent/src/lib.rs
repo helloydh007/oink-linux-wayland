@@ -48,6 +48,7 @@ pub mod backend;
 pub mod diagnostics;
 pub mod microphone_plugin;
 pub mod streams;
+pub mod system_locale;
 pub mod threads;
 
 #[cfg(all(test, debug_assertions))]

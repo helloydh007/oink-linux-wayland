@@ -35,6 +35,8 @@ pub mod diagnostics;
 pub mod display_power;
 pub mod gesture_trace;
 pub mod jitter;
+#[cfg(not(any(target_os = "macos", windows)))]
+mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 pub mod native_lifecycle;
@@ -83,6 +85,7 @@ pub fn native_key_supported(os: &str, code: KeyCode) -> bool {
     match os {
         "macos" => mac_keymap::hid_to_mac(code).is_some() || mac_keymap::hid_to_nx(code).is_some(),
         "windows" => win_keymap::lookup_hid(code).is_some(),
+        "linux" => linux::native_key_supported(code),
         _ => false,
     }
 }
@@ -442,6 +445,8 @@ pub fn platform_backend() -> Result<Box<dyn InputBackend>, InputError> {
     return macos::backend();
     #[cfg(windows)]
     return windows::backend();
+    #[cfg(not(any(target_os = "macos", windows)))]
+    return linux::backend();
     #[allow(unreachable_code)]
     Err(InputError::Unsupported)
 }

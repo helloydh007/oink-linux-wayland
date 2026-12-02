@@ -421,6 +421,8 @@ export const en = {
   // pairing/AddPanel.tsx
   "输入 IP 配对": "Pair by IP address",
   "刷新": "Refresh",
+  "刷新布局": "Refresh layout",
+  "布局已刷新": "Layout refreshed",
   "刷新附近设备": "Refresh nearby devices",
   "正在刷新": "Refreshing",
   "配对请求": "Pairing requests",

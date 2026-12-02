@@ -13,3 +13,7 @@ __pycache__/
 
 # agent worktrees (Agent isolation: worktree)
 /.claude/worktrees/
+
+# local Linux packaging sandbox / downloaded AppImage runtime
+.dev/
+packaging/linux/runtime-x86_64

@@ -129,9 +129,10 @@ impl NodeOptions {
             clipboard,
             // macOS、Windows backend 都把系统的自动重复作为再一次按下上报（重复只在源机产生），
             // 都支持在截获回调里切换模式。
+            // Linux 的 evdev 后端忽略内核重复事件，由路由按到手感设置生成重复。
             mode_switch_in_callback: true,
-            capture_reports_key_repeat: true,
-            cursor_trail: true,
+            capture_reports_key_repeat: !cfg!(not(any(target_os = "macos", windows))),
+            cursor_trail: cfg!(any(target_os = "macos", windows)),
         })
     }
 }

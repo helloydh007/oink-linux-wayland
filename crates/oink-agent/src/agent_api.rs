@@ -345,6 +345,43 @@ fn platform_permission_kinds(os: Os, macos_major: i64) -> &'static [PermissionKi
     }
 }
 
+/// Installs the Linux input udev rule through one polkit prompt. The rule is
+/// fixed content; no user-provided path or shell interpolation reaches root.
+#[cfg(not(any(target_os = "macos", windows)))]
+fn install_linux_input_permissions() -> ApiResult<()> {
+    use std::io::Write;
+    const RULE: &str = "SUBSYSTEM==\"input\", KERNEL==\"event*\", TAG+=\"uaccess\"\nKERNEL==\"uinput\", TAG+=\"uaccess\", MODE=\"0660\", GROUP=\"input\"\n";
+    let mut child = std::process::Command::new("pkexec")
+        .args([
+            "/bin/sh",
+            "-c",
+            "/bin/cat > /etc/udev/rules.d/71-oink-input.rules && /usr/bin/udevadm control --reload-rules && /usr/bin/udevadm trigger --subsystem-match=input && /usr/bin/udevadm trigger --subsystem-match=misc",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|error| ApiError::Internal {
+            message: format!("pkexec unavailable: {error}"),
+        })?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(RULE.as_bytes()).map_err(|error| ApiError::Internal {
+            message: error.to_string(),
+        })?;
+    }
+    let status = child.wait().map_err(|error| ApiError::Internal {
+        message: error.to_string(),
+    })?;
+    if status.success()
+        && std::fs::read_to_string("/etc/udev/rules.d/71-oink-input.rules")
+            .is_ok_and(|text| text.contains("uaccess"))
+    {
+        Ok(())
+    } else {
+        Err(ApiError::Unavailable {
+            message: "安装输入权限被取消或失败".into(),
+        })
+    }
+}
+
 fn permission_settings_target(kind: PermissionKind, os: Os, macos_major: i64) -> Option<&'static str> {
     if !platform_permission_kinds(os, macos_major).contains(&kind)
         && !(os == Os::Macos && kind == PermissionKind::AudioCapture)
@@ -1874,6 +1911,12 @@ impl AgentApi for Node {
     }
 
     fn open_permission_settings(&self, kind: PermissionKind) -> ApiResult<()> {
+        // Linux has no privacy-settings pane for device nodes. The actionable
+        // grant is a udev rule, installed through one polkit prompt.
+        #[cfg(not(any(target_os = "macos", windows)))]
+        if matches!(kind, PermissionKind::Accessibility | PermissionKind::InputMonitoring) {
+            return install_linux_input_permissions();
+        }
         let (os, major) = local_permission_platform();
         let Some(url) = permission_settings_target(kind, os, major) else {
             return Err(ApiError::Unsupported {

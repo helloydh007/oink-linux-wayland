@@ -2,6 +2,10 @@
 #[cfg(any(target_os = "macos", windows))]
 mod app_icon;
 pub mod boot;
+#[cfg(not(any(target_os = "macos", windows)))]
+mod linux;
+#[cfg(not(any(target_os = "macos", windows)))]
+pub use linux::run;
 #[cfg(any(target_os = "macos", windows, test))]
 mod creation_queue;
 #[cfg(any(windows, test))]

@@ -2,9 +2,10 @@ fn main() {
     println!("cargo:rerun-if-env-changed=OINK_RELEASE_VERSION");
     println!("cargo:rerun-if-env-changed=OINK_RELEASE_BUILD");
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    if target_os != "macos" && target_os != "windows" {
-        return;
-    }
+    // Linux builds the Tauri resources too; only the Windows native drop
+    // receiver and manifest are Windows-specific.
+    #[cfg(not(any(target_os = "macos", windows)))]
+    tauri_build::build();
     #[cfg(any(target_os = "macos", windows))]
     if target_os == "windows" {
         #[cfg(windows)]

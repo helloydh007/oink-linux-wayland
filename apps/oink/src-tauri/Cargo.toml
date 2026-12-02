@@ -34,12 +34,18 @@ base64 = "0.22"
 image = { version = "0.25.9", default-features = false, features = ["png", "jpeg"] }
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"] }
 
-# 产品只支持 macOS 与 Windows：其他系统上只编译与平台无关的部分（JSON 约定测试），
-# 这样 Linux CI 不需要安装 WebKitGTK 等系统依赖。
+# macOS/Windows keep the native tray. Linux uses a StatusNotifierItem tray
+# through libayatana-appindicator when the desktop provides a tray host.
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
 tauri = { version = "~2.12.4", features = ["tray-icon", "image-png"] }
 
+[target.'cfg(not(any(target_os = "macos", windows)))'.dependencies]
+tauri = { version = "~2.12.4", features = ["image-png", "tray-icon"] }
+
 [target.'cfg(any(target_os = "macos", windows))'.build-dependencies]
+tauri-build = { version = "~2.7.3", features = [] }
+
+[target.'cfg(not(any(target_os = "macos", windows)))'.build-dependencies]
 tauri-build = { version = "~2.7.3", features = [] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

@@ -45,6 +45,10 @@ windows = { version = "0.62", features = [
 [target.'cfg(windows)'.dev-dependencies]
 serde_json.workspace = true
 
+# Wayland desktops: kscreen-doctor/wlr-randr JSON enumeration.
+[target.'cfg(not(any(target_os = "macos", windows)))'.dependencies]
+serde_json.workspace = true
+
 [lints]
 workspace = true
 

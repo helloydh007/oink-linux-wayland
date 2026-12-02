@@ -14,6 +14,8 @@ pub use oink_foundation::display::DisplayInfo;
 pub mod arrangement;
 
 pub mod layout;
+#[cfg(not(any(target_os = "macos", windows)))]
+mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 pub mod projection;
@@ -107,6 +109,8 @@ pub fn platform_backend() -> Result<Box<dyn DisplayBackend>, DisplayError> {
     return macos::backend();
     #[cfg(windows)]
     return windows::backend();
+    #[cfg(not(any(target_os = "macos", windows)))]
+    return Ok(Box::new(linux::Backend::new()?));
     #[allow(unreachable_code)]
     Err(DisplayError::Unsupported)
 }

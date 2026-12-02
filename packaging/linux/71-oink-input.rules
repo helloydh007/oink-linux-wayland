@@ -1,0 +1,8 @@
+# Oink needs to read physical input devices (keyboard/mouse/touchpad) and
+# create uinput virtual devices on Wayland. Both grants are scoped to the
+# user of the active local session through systemd-logind's uaccess ACL.
+#
+# Installing this rule lets any process of that user read all local input.
+# Remove the file and run `udevadm control --reload-rules` to revoke it.
+SUBSYSTEM=="input", KERNEL=="event*", TAG+="uaccess"
+KERNEL=="uinput", TAG+="uaccess", MODE="0660", GROUP="input"

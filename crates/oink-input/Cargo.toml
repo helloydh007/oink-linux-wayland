@@ -15,6 +15,17 @@ tracing.workspace = true
 serde.workspace = true
 crossbeam-queue = "0.3"
 
+# Linux/Wayland: read physical devices through evdev and inject through uinput.
+[target.'cfg(not(any(target_os = "macos", windows)))'.dependencies]
+oink-display.workspace = true
+evdev = "0.13"
+libc = "0.2"
+# Wayland pointer injection through the RemoteDesktop portal + libei/EIS.
+ashpd = { version = "0.14", default-features = false, features = ["tokio", "remote_desktop", "screencast"] }
+reis = { version = "0.7.1", features = ["tokio"] }
+futures-util = "0.3"
+tokio = { workspace = true }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
 objc2-core-foundation = "0.3"

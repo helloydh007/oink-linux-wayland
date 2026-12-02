@@ -178,11 +178,26 @@ export function App() {
     const operatingRef = useRef(false);
     const savingLayout = operating || profiles?.operation?.status === 'running' || profiles?.operation?.status === 'outcome_unknown';
     const [createOpen, setCreateOpen] = useState(false);
+    const [refreshingLayout, setRefreshingLayout] = useState(false);
     const [screenPreview, setScreenPreview] = useState<Record<string, Rect> | null>(null);
     const geometry = state.layout ? nativeLayout(state.layout, history.value?.native, history.value) : null;
     const screens = presentScreens(geometry ? renderLayout(geometry,state.wallpapers,history.value?.placements) : [], devices);
     // A device-local editing preference; only manual canvas edits compact.
     const compactLayout = prefs.presentation.compact_layout;
+    // Pull the group's current arrangement on demand. Normal updates arrive as
+    // backend events; this covers a missed event or a change made while the
+    // window was not receiving pushes.
+    const refreshLayout = async () => {
+        if (refreshingLayout) return;
+        setRefreshingLayout(true);
+        try {
+            await agent.query('layout', api.layout);
+            await agent.query('layoutProfiles', api.layoutProfiles);
+            await agent.query('cards', api.deviceCards).catch(() => {});
+            toast.info({ title: tr('布局已刷新') });
+        } catch (error) { reportBackendFailure(error); }
+        finally { setRefreshingLayout(false); }
+    };
     const setNavMode = (mode: typeof navMode) => {
         if (mode === navMode) return;
         if (mode === 'settings') setSettingsMounted(true);
@@ -241,7 +256,7 @@ export function App() {
         return observePanel(winEl);
     }, [view,winEl,self?.id,!!prefs.local]);
     useEffect(() => {
-        if (state.boot?.platform === 'windows' && prefs.local) void shell.setStatusIcon(prefs.local.show_status_icon).catch(() => agent.fail('unavailable'));
+        if (state.boot?.platform && state.boot.platform !== 'macos' && prefs.local) void shell.setStatusIcon(prefs.local.show_status_icon).catch(() => agent.fail('unavailable'));
     }, [state.boot?.platform,prefs.local?.show_status_icon]);
     useEffect(() => {if(prefs.local)void shell.setLogLevel(prefs.local.log_level).catch(()=>agent.fail('unavailable'));},[prefs.local?.log_level]);
     useEffect(() => {if(prefs.local)void shell.setLanguage(prefs.local.ui_language).catch(()=>agent.fail('unavailable'));},[prefs.local?.ui_language]);
@@ -726,6 +741,8 @@ export function App() {
               <span className="canvas-tools__sep"/>
               {/* Two screens with arrows closing their gap: compaction after a manual edit. */}
               <Tooltip interactive={false} placement="bottom" content={tr('自动靠拢')}><Button variant="ghost" size="sm" iconOnly aria-label={tr('自动靠拢')} aria-pressed={compactLayout} disabled={savingLayout} onClick={toggleCompact}><CompactIcon/></Button></Tooltip>
+              <span className="canvas-tools__sep"/>
+              <Tooltip interactive={false} placement="bottom" content={tr('刷新布局')}><Button variant="ghost" size="sm" iconOnly aria-label={tr('刷新布局')} disabled={savingLayout || refreshingLayout} onClick={() => { void refreshLayout(); }}><Icon name="refresh"/></Button></Tooltip>
             </div>
             <Arrangement platform={platform} screens={visible} geometryScreens={screens} onProjection={previewScreens} onScreensChange={(next, change) => { void saveScreens(next, change.label, change.merge); }} selectedId={selected} onSelect={selectScreen} settings={{ showHotZones: false, snapping: true, compact: compactLayout, padding: navOpen ? 24 : 48, step: 10 }} keyScope={canvas} hintId={hint} selectedGroup={!screenOnly && selectedDevice ? new Set(screens.filter(s => s.device === selectedDevice).map(s => s.id)) : selection.length > 1 ? new Set(selection) : undefined} contextFor={s => `screen:${s.id}`} screenEditable={s => !!s.device && editable.has(s.device) && independent(s)} screenPreview={screenPreview} onScreenMove={move => { void moveScreen(move); }}/>
           </div>

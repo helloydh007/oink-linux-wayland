@@ -40,7 +40,7 @@ impl Namespace for Remote {
             .unwrap_or_default()
     }
     fn requires_native_files(&self) -> bool {
-        true
+        cfg!(any(target_os = "macos", windows))
     }
     fn prepare(&self) -> io::Result<()> {
         self.files()?.ready().map(|_| ())
@@ -69,13 +69,24 @@ impl Namespace for Remote {
         }
     }
     fn native_open(&self, node: NodeId, offset: u64) -> Option<io::Result<FileReader>> {
-        Some((|| {
-            self.active_files()?;
-            if matches!(*self.0.demand.lock().unwrap(), Demand::Drop(_)) {
-                self.start_delivery();
-            }
-            self.files()?.native()?.open(node, offset)
-        })())
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            // Linux has no native received-file catalog: read the linked copy
+            // over the network instead of waiting for a File Provider that
+            // never binds here (native() would return WouldBlock forever).
+            let _ = (node, offset);
+            None
+        }
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            Some((|| {
+                self.active_files()?;
+                if matches!(*self.0.demand.lock().unwrap(), Demand::Drop(_)) {
+                    self.start_delivery();
+                }
+                self.files()?.native()?.open(node, offset)
+            })())
+        }
     }
     fn native_metadata(&self, node: NodeId) -> Option<io::Result<crate::FileMetadata>> {
         match self.files().and_then(|files| files.native()) {

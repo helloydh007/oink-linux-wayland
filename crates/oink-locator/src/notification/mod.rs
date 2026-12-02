@@ -7,11 +7,15 @@ use std::time::{Duration, Instant};
 mod color;
 mod interaction;
 pub use interaction::Feedback;
+#[cfg(not(any(target_os = "macos", windows)))]
+mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 mod raster;
 #[cfg(windows)]
 mod windows;
+#[cfg(not(any(target_os = "macos", windows)))]
+use linux as platform;
 #[cfg(target_os = "macos")]
 use macos as platform;
 #[cfg(windows)]
@@ -22,6 +26,10 @@ pub fn scale_for(_display: &DisplayInfo) -> f64 {
     1.0
 }
 #[cfg(windows)]
+pub fn scale_for(display: &DisplayInfo) -> f64 {
+    platform::scale_for(display)
+}
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn scale_for(display: &DisplayInfo) -> f64 {
     platform::scale_for(display)
 }
