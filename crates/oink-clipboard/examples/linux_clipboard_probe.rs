@@ -25,6 +25,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let before = backend.read()?;
     println!("initial items={:?} sensitivity={:?}", before.items, before.sensitivity);
 
+    if std::env::args().nth(1).as_deref() == Some("--read") {
+        for item in &before.items {
+            match item {
+                oink_foundation::clipboard::ClipData::Png(bytes) => println!("png {} bytes", bytes.len()),
+                oink_foundation::clipboard::ClipData::Files(entries) => println!(
+                    "files {:?}",
+                    entries
+                        .iter()
+                        .map(|entry| (entry.path.clone(), entry.local_path.clone()))
+                        .collect::<Vec<_>>()
+                ),
+                other => println!("item {:?}", std::mem::discriminant(other)),
+            }
+        }
+        return Ok(());
+    }
+
     if let Some(path) = std::env::args_os().nth(1) {
         let path = std::path::PathBuf::from(path);
         let name = path
@@ -38,10 +55,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             modified_ms: None,
             local_path: Some(path),
         };
-        let count = backend.write(
-            &[oink_foundation::clipboard::ClipData::Files(vec![entry])],
-            oink_foundation::clipboard::Sensitivity::Normal,
-        )?;
+        let mut items = vec![oink_foundation::clipboard::ClipData::Files(vec![entry])];
+        if std::env::args_os().nth(2).is_some() {
+            // A file manager may also expose an image thumbnail flavor. Add a
+            // deliberately different 1x1 PNG to observe which representation
+            // wins on the receiving side.
+            items.insert(
+                0,
+                oink_foundation::clipboard::ClipData::Png(vec![
+                    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+                    0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15,
+                    0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0,
+                    0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x49,
+                    0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+                ]),
+            );
+        }
+        let count = backend.write(&items, oink_foundation::clipboard::Sensitivity::Normal)?;
         println!("wrote file count={count}");
         // The selection is served by this process; keep it alive while the
         // backend watcher and its peers observe the copy.

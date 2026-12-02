@@ -370,6 +370,30 @@ fn wayland_inventory(items: &[ClipData]) -> Inventory {
         bytes.insert(id, data);
     };
     let has_files = items.iter().any(|item| matches!(item, ClipData::Files(_)));
+    // A file manager's image/png flavor for a copied PNG file is usually a
+    // small thumbnail, not the image. Read the file itself first; that
+    // representation must win the MIME dedupe on the receiving side.
+    let mut has_png_file = false;
+    for item in items {
+        let ClipData::Files(entries) = item else { continue };
+        for entry in entries {
+            let Some(path) = entry.local_path.as_deref() else { continue };
+            if !path
+                .extension()
+                .is_some_and(|ext| ext.to_string_lossy().eq_ignore_ascii_case("png"))
+            {
+                continue;
+            }
+            has_png_file = true;
+            let Ok(metadata) = std::fs::metadata(path) else { continue };
+            if !metadata.is_file() || metadata.len() > MAX_CLIP_BYTES {
+                continue;
+            }
+            if let Ok(image) = std::fs::read(path) {
+                push("image/png", StandardFormat::Png, image);
+            }
+        }
+    }
     for item in items {
         match item {
             // File managers commonly offer the same selection as both
@@ -389,30 +413,12 @@ fn wayland_inventory(items: &[ClipData]) -> Inventory {
             ClipData::Text(text) => push("text/plain", StandardFormat::Text, text.clone().into_bytes()),
             ClipData::Html(html) => push("text/html", StandardFormat::Html, html.clone().into_bytes()),
             ClipData::Rtf(rtf) => push("application/rtf", StandardFormat::Rtf, rtf.clone()),
+            // A copied PNG file already contributed its own bytes above.
+            ClipData::Png(_) if has_png_file => {}
             ClipData::Png(png) => push("image/png", StandardFormat::Png, png.clone()),
-            ClipData::Files(entries) => {
-                // A copied image is also offered as real image bytes so a
-                // document editor can paste it directly. The file namespace
-                // below carries the same file for file-manager pastes.
-                for entry in entries {
-                    let Some(path) = entry.local_path.as_deref() else { continue };
-                    if !path
-                        .extension()
-                        .is_some_and(|ext| ext.to_string_lossy().eq_ignore_ascii_case("png"))
-                    {
-                        continue;
-                    }
-                    let Ok(metadata) = std::fs::metadata(path) else { continue };
-                    if !metadata.is_file() || metadata.len() > MAX_CLIP_BYTES {
-                        continue;
-                    }
-                    if let Ok(image) = std::fs::read(path) {
-                        push("image/png", StandardFormat::Png, image);
-                    }
-                }
-                // No text/uri-list: its file:// URLs name source-machine paths.
-                // The provider's file namespace carries the actual files.
-            }
+            // No text/uri-list: its file:// URLs name source-machine paths.
+            // The provider's file namespace carries the actual files.
+            ClipData::Files(_) => {}
             _ => {}
         }
     }
