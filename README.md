@@ -55,7 +55,7 @@ Not tested: GNOME, ARM64, mixed-DPI multi-monitor, X11 sessions, audio, native d
 
 ### Install (AppImage)
 
-Download the latest AppImage from [Releases](../../releases).
+Download the latest AppImage from [Releases](https://github.com/helloydh007/oink-linux-wayland/releases).
 
 System dependencies (not bundled):
 
@@ -147,7 +147,7 @@ Oink 是一个点对点软件 KVM：一套键盘、鼠标、剪贴板（在原�
 
 ### 安装（AppImage）
 
-从 [Releases](../../releases) 下载最新 AppImage。
+从 [Releases](https://github.com/helloydh007/oink-linux-wayland/releases) 下载最新 AppImage。
 
 系统依赖（不随 AppImage 打包）：
 
@@ -202,5 +202,5 @@ docker exec oink-builder bash -c 'cd /src && packaging/linux/build-appimage.sh /
 ### Upstream / 上游
 
 - Original project / 原始项目: <https://github.com/oinkvm/oink>
-- Original READMEs / 上游 README: [English](README.md) (replaced by this file), [简体中文](README.zh-CN.md), [日本語](README.ja.md), [한국어](README.ko.md)
+- Original READMEs / 上游 README: [original English README](https://github.com/oinkvm/oink/blob/main/README.md), [简体中文](README.zh-CN.md), [日本語](README.ja.md), [한국어](README.ko.md)
 - Linux port notes / Linux 移植说明: [LINUX.md](LINUX.md)
