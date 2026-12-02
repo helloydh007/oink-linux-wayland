@@ -222,12 +222,18 @@ async fn run(
                     }
                     Command::Scroll { dx, dy, pixels } => {
                         if let Some(scroll) = device.interface::<ei::Scroll>() {
+                            // The view convention is inverted on both axes relative
+                            // to EIS: positive EIS x scrolls right and positive y
+                            // scrolls down, while positive dx/dy move the view left
+                            // and up. Both axes must be forwarded or horizontal
+                            // wheels and touchpad scrolling are lost.
                             if pixels {
-                                // Smooth pixels; the view convention is inverted
-                                // relative to EIS' positive-down axis.
-                                scroll.scroll(dx as f32, -dy as f32);
+                                scroll.scroll(-dx as f32, -dy as f32);
                             } else {
-                                scroll.scroll_discrete(0, (-dy * 120.0).round() as i32);
+                                scroll.scroll_discrete(
+                                    (-dx * 120.0).round() as i32,
+                                    (-dy * 120.0).round() as i32,
+                                );
                             }
                         }
                     }

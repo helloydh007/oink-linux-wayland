@@ -713,6 +713,10 @@ struct SourceDevice {
     /// Pending wheel motion in notches.
     wheel: Point,
     wheel_hi: Point,
+    /// The kernel emits a legacy notch plus a `*_HI_RES` delta when a device
+    /// reports high-resolution wheels. Count only one of the two.
+    hi_res_wheel: bool,
+    hi_res_hwheel: bool,
     touch: Touchpad,
 }
 
@@ -773,9 +777,13 @@ impl SourceDevice {
         let keyboard = keys.is_some_and(|keys| {
             keymap::looks_like_keyboard(keys) || keymap::looks_like_media(keys)
         });
-        let mouse = device.supported_relative_axes().is_some_and(|axes| {
+        let relative = device.supported_relative_axes();
+        let mouse = relative.is_some_and(|axes| {
             axes.contains(RelativeAxisCode::REL_X) && axes.contains(RelativeAxisCode::REL_Y)
         });
+        let hi_res_wheel = relative.is_some_and(|axes| axes.contains(RelativeAxisCode::REL_WHEEL_HI_RES));
+        let hi_res_hwheel =
+            relative.is_some_and(|axes| axes.contains(RelativeAxisCode::REL_HWHEEL_HI_RES));
         let touchpad = device.supported_absolute_axes().is_some_and(|axes| {
             axes.contains(AbsoluteAxisCode::ABS_MT_POSITION_X)
                 && axes.contains(AbsoluteAxisCode::ABS_MT_POSITION_Y)
@@ -814,6 +822,8 @@ impl SourceDevice {
             motion: Point::default(),
             wheel: Point::default(),
             wheel_hi: Point::default(),
+            hi_res_wheel,
+            hi_res_hwheel,
             touch,
         })
     }
@@ -1077,8 +1087,14 @@ fn handle_event(source: &mut SourceDevice, event: &evdev::InputEvent, shared: &S
             match event.code() {
                 code if code == RelativeAxisCode::REL_X.0 => source.motion.x += value,
                 code if code == RelativeAxisCode::REL_Y.0 => source.motion.y += value,
-                code if code == RelativeAxisCode::REL_WHEEL.0 => source.wheel.y += value,
-                code if code == RelativeAxisCode::REL_HWHEEL.0 => source.wheel.x -= value,
+                // High-resolution devices report the same movement twice: the
+                // kernel synthesizes a legacy notch next to the fine delta.
+                code if code == RelativeAxisCode::REL_WHEEL.0 && !source.hi_res_wheel => {
+                    source.wheel.y += value
+                }
+                code if code == RelativeAxisCode::REL_HWHEEL.0 && !source.hi_res_hwheel => {
+                    source.wheel.x -= value
+                }
                 code if code == RelativeAxisCode::REL_WHEEL_HI_RES.0 => {
                     source.wheel_hi.y += value / 120.0
                 }
