@@ -1268,6 +1268,7 @@ pub(crate) fn api_event(recorder: &Recorder, event: &crate::api::ApiEvent) {
             phase: match f.phase {
                 FileTransferPhase::Pending => 0,
                 FileTransferPhase::Downloading => 1,
+                FileTransferPhase::Waiting => 5,
                 FileTransferPhase::Ready => 2,
                 FileTransferPhase::Failed => 3,
                 FileTransferPhase::Cancelled => 4,

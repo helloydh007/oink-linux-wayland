@@ -708,6 +708,8 @@ struct SourceDevice {
     mouse: bool,
     touchpad: bool,
     grabbed: bool,
+    /// A failed grab is retried on every rescan; say so once per device.
+    grab_warned: bool,
     /// Pending relative motion since the last SYN_REPORT.
     motion: Point,
     /// Pending wheel motion in notches.
@@ -819,6 +821,7 @@ impl SourceDevice {
             mouse,
             touchpad,
             grabbed: false,
+            grab_warned: false,
             motion: Point::default(),
             wheel: Point::default(),
             wheel_hi: Point::default(),
@@ -834,9 +837,13 @@ impl SourceDevice {
         }
         let result = if want { self.device.grab() } else { self.device.ungrab() };
         match result {
-            Ok(()) => self.grabbed = want,
+            Ok(()) => {
+                self.grabbed = want;
+                self.grab_warned = false;
+            }
             Err(error) => {
-                if want {
+                if want && !self.grab_warned {
+                    self.grab_warned = true;
                     warn!(path = %self.path.display(), name = %self.name, %error, "could not grab input device");
                 }
             }

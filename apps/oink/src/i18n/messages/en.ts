@@ -128,6 +128,9 @@ export const en = {
 
   "{0}：禁用": "{0}: disabled",
   "禁用该设备的鼠标（防误触）": "Disable this device’s mouse (prevents accidental input)",
+  "直接粘贴上限": "Direct paste limit",
+  "不超过此大小的文件会自动下载，可直接粘贴；超过的先不下载，在托盘菜单里选择是否接收": "Files up to this size download automatically and paste right away. Larger selections stay undownloaded until you choose to receive them from the tray menu",
+  "直接 粘贴 上限 大小 文件 接收 托盘": "direct paste limit size file receive tray",
   "收到的文件": "Received files",
   "从其它设备粘贴或拖拽到本机的文件": "Files pasted or dragged here from other devices",
   "自动清理收到的文件": "Automatically remove received files",

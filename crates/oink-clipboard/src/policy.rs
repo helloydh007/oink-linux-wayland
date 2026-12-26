@@ -30,9 +30,20 @@ pub struct Settings {
     /// format subset of the previous clipboard content (crate::dedupe). Local.
     #[serde(default = "enabled_by_default")]
     pub dedupe: bool,
+    /// Largest received file selection, in MiB, that is downloaded and
+    /// published without asking. Wayland has no lazy clipboard-file API, so
+    /// the whole selection is copied before it can be pasted; a larger one
+    /// waits in the tray until it is accepted. Lazy-file platforms ignore it.
+    /// Omitted by settings written before this limit existed.
+    #[serde(default = "direct_paste_limit_default")]
+    pub direct_paste_limit_mb: u32,
 }
 fn enabled_by_default() -> bool {
     true
+}
+pub const DIRECT_PASTE_LIMIT_MB: u32 = 200;
+fn direct_paste_limit_default() -> u32 {
+    DIRECT_PASTE_LIMIT_MB
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -41,6 +52,7 @@ impl Default for Settings {
             send: true,
             remove_ds_store: true,
             dedupe: true,
+            direct_paste_limit_mb: DIRECT_PASTE_LIMIT_MB,
         }
     }
 }

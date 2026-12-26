@@ -30,15 +30,15 @@ Oink is a peer-to-peer software KVM: one set of keyboard, mouse, clipboard and (
 | Multi-monitor pointer | EIS `ei_pointer_absolute` in compositor **global logical coordinates**; COSMIC advertises per-output regions (e.g. `0,0 1920×1080` + `1920,0 2560×1440`) | ✅ Tested on KDE and COSMIC |
 | Display enumeration | KDE `kscreen-doctor -j`, COSMIC `cosmic-randr list --kdl`, wlroots `wlr-randr --json`; 2 s polling; manual **Refresh layout** button | ✅ Tested |
 | Clipboard | Wayland `wlr-data-control` via `wl-clipboard-rs`: text, HTML, RTF, PNG, `text/uri-list` | ✅ Tested |
-| File clipboard | Remote files are downloaded to `~/.cache/oink/clipboard-files/` and published as **local** `text/uri-list` paths; copied PNG files are also offered as `image/png`; selections up to 8 GiB (verified with a 556 MiB archive) | ✅ Tested both directions |
+| File clipboard | Remote files are downloaded to `~/.cache/oink/clipboard-files/` and published as **local** `text/uri-list` paths; copied PNG files are also offered as `image/png`; selections up to the **direct paste limit** (default 200 MB, Settings → Clipboard, 50 MB–8 GB) arrive automatically, larger ones wait for **Receive files** in the tray; hard cap 8 GiB (verified with a 556 MiB archive); the cache keeps the newest 4 selections within ~2 GiB / 32 folders | ✅ Tested both directions |
 | Pairing | Six-digit code flow, stale-revision refresh/retry after cancel or reconnect, live pairing events | ✅ Implemented |
-| System tray | StatusNotifierItem via libayatana-appindicator; menu **Show Oink / Quit Oink**; closing the window keeps sharing in the tray | ✅ Tested KDE and COSMIC |
+| System tray | StatusNotifierItem via libayatana-appindicator; menu **Show Oink / Quit Oink** (plus **Receive files / Ignore this selection** while a held file selection is waiting); desktop notification when a selection is held or ready; closing the window keeps sharing in the tray | ✅ Tested KDE and COSMIC |
 | Group / layout / routing | Upstream peer-to-peer group logic reused; live layout and device-card events fixed for the Linux shell | ✅ Tested |
 | Packaging | Single-binary AppImage (UI + `--backend` service) | ✅ Tested |
 
 **Not available on Linux yet**
 
-- Native cross-device **drag and drop**: Wayland does not let a normal client observe another app's drag session or inject one into another app. Use **Ctrl+C / Ctrl+V** instead; files and images are transferred by the clipboard.
+- Native cross-device **drag and drop**: Wayland does not let a normal client observe another app's drag session or inject one into another app. Use **Ctrl+C / Ctrl+V** instead; files and images are transferred by the clipboard. A clipboard-assisted compromise (copy on the source, then drag with the button held across the screen edge to drop on the other machine) is under consideration; it would still rely on the clipboard transfer described above.
 - Audio sharing (`oink-audio` still has only macOS/Windows capture).
 - XDG autostart, native application menus, update channel, full touchpad gestures, global cursor hiding/warping.
 
@@ -122,15 +122,15 @@ Oink 是一个点对点软件 KVM：一套键盘、鼠标、剪贴板（在原�
 | 多显示器指针 | EIS `ei_pointer_absolute` 使用合成器**全局逻辑坐标**；COSMIC 会广告每个输出的区域（如 `0,0 1920×1080` + `1920,0 2560×1440`） | ✅ KDE/COSMIC 已验证 |
 | 显示器枚举 | KDE `kscreen-doctor -j`、COSMIC `cosmic-randr list --kdl`、wlroots `wlr-randr --json`；2 秒轮询；排列页有**刷新布局**按钮 | ✅ 已验证 |
 | 剪贴板 | Wayland `wlr-data-control`（`wl-clipboard-rs`）：文本、HTML、RTF、PNG、`text/uri-list` | ✅ 已验证 |
-| 文件剪贴板 | 远端文件会下载到 `~/.cache/oink/clipboard-files/`，再以**本地真实路径**的 `text/uri-list` 发布；复制的 PNG 还会额外提供 `image/png`；单次选择最大 8 GiB（已用 556 MiB 压缩包验证） | ✅ 双向已验证 |
+| 文件剪贴板 | 远端文件会下载到 `~/.cache/oink/clipboard-files/`，再以**本地真实路径**的 `text/uri-list` 发布；复制的 PNG 还会额外提供 `image/png`；不超过**直接粘贴上限**（默认 200 MB，设置 → 剪贴板，50 MB–8 GB）的文件选择会自动到达，超过的等待托盘菜单的**接收文件**；硬上限 8 GiB（已用 556 MiB 压缩包验证）；缓存保留最近 4 个选择，总量约 2 GiB、最多 32 个目录 | ✅ 双向已验证 |
 | 配对 | 六位码流程；取消配对/重连后遇到 `StateChanged`/`StaleRevision` 自动刷新并用最新 revision 重试；配对事件实时推送 | ✅ 已实现 |
-| 系统托盘 | 通过 libayatana-appindicator 注册 StatusNotifierItem；菜单“显示 Oink / 退出 Oink”；关闭主窗口留在托盘继续共享 | ✅ KDE/COSMIC 已验证 |
+| 系统托盘 | 通过 libayatana-appindicator 注册 StatusNotifierItem；菜单“显示 Oink / 退出 Oink”（有等待接收的文件选择时另有“接收文件 / 忽略这次文件”）；选择被暂存或就绪时发桌面通知；关闭主窗口留在托盘继续共享 | ✅ KDE/COSMIC 已验证 |
 | 组网/布局/路由 | 复用上游点对点组逻辑；修复 Linux 外壳的实时布局与设备卡事件推送 | ✅ 已验证 |
 | 打包 | 单二进制 AppImage（UI + `--backend` 服务进程） | ✅ 已验证 |
 
 **Linux 上暂不可用**
 
-- **原生跨设备拖放**：Wayland 不允许普通客户端监视其他应用的拖拽会话，也不允许向其他应用注入拖拽。请用 **Ctrl+C / Ctrl+V**；文件与图片会通过剪贴板传输。
+- **原生跨设备拖放**：Wayland 不允许普通客户端监视其他应用的拖拽会话，也不允许向其他应用注入拖拽。请用 **Ctrl+C / Ctrl+V**；文件与图片会通过剪贴板传输。另有一个基于剪贴板的折中方案在考虑中（源机上先复制，再按住拖过屏幕边缘到另一台机器松开），底层仍依赖上面的剪贴板传输。
 - 音频共享（`oink-audio` 仍只有 macOS/Windows 采集实现）。
 - XDG 开机自启动、原生应用菜单、更新通道、完整触摸板手势、全局光标隐藏/锁定。
 

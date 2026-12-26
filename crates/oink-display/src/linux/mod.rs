@@ -30,6 +30,11 @@ use crate::{
 /// How often the watcher re-reads the compositor configuration.
 const POLL: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Most a compositor tool may print, and how long it may take. A hung or
+/// chatty helper must not pin the display watcher that calls it.
+const OUTPUT_LIMIT: u64 = 4 * 1024 * 1024;
+const OUTPUT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Receives the parsing result of one compositor tool.
 type Enumerate = fn(&[u8]) -> Result<Vec<DisplayInfo>, String>;
 
@@ -82,10 +87,7 @@ fn sources() -> Vec<Source> {
 }
 
 fn query(source: &Source) -> Result<Vec<DisplayInfo>, String> {
-    let output = std::process::Command::new(source.program)
-        .args(source.args)
-        .output()
-        .map_err(|error| format!("{}: {error}", source.program))?;
+    let output = run(source.program, source.args)?;
     if !output.status.success() {
         return Err(format!(
             "{} exited {}: {}",
@@ -95,6 +97,70 @@ fn query(source: &Source) -> Result<Vec<DisplayInfo>, String> {
         ));
     }
     (source.parse)(&output.stdout)
+}
+
+struct Output {
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+/// `Command::output` with a deadline and a cap on what is kept.
+fn run(program: &str, args: &[&str]) -> Result<Output, String> {
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("{program}: {error}"))?;
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
+    let deadline = std::time::Instant::now() + OUTPUT_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{program} did not answer within {OUTPUT_TIMEOUT:?}"));
+            }
+            Err(error) => return Err(format!("{program}: {error}")),
+        }
+    };
+    // The pipes close when the tool exits; a grandchild still holding one
+    // must not hold this caller as well.
+    let left = OUTPUT_TIMEOUT;
+    Ok(Output {
+        status,
+        stdout: stdout.recv_timeout(left).unwrap_or_default(),
+        stderr: stderr.recv_timeout(left).unwrap_or_default(),
+    })
+}
+
+/// Reads a pipe on its own thread, keeping the first [`OUTPUT_LIMIT`] bytes
+/// and discarding the rest so the writer never blocks on a full pipe. A
+/// reader that could not start yields nothing.
+fn drain<R: std::io::Read + Send + 'static>(pipe: Option<R>) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new().spawn(move || {
+        let mut kept = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = std::io::Read::read_to_end(&mut std::io::Read::take(&mut pipe, OUTPUT_LIMIT), &mut kept);
+            let mut sink = [0u8; 8192];
+            loop {
+                match std::io::Read::read(&mut pipe, &mut sink) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        }
+        let _ = tx.send(kept);
+    });
+    rx
 }
 
 /// Swaps dimensions for quarter-turn rotations so pixel and logical sizes

@@ -1132,6 +1132,9 @@ pub struct ClipboardSettings {
     pub send: bool,
     pub remove_ds_store: bool,
     pub dedupe: bool,
+    /// Received files up to this size (MiB) are pasted directly; larger
+    /// selections wait for an explicit accept. Linux/Wayland only.
+    pub direct_paste_limit_mb: u32,
 }
 impl Default for ClipboardSettings {
     fn default() -> Self {
@@ -1145,6 +1148,7 @@ impl From<oink_clipboard::policy::Settings> for ClipboardSettings {
             send: settings.send,
             remove_ds_store: settings.remove_ds_store,
             dedupe: settings.dedupe,
+            direct_paste_limit_mb: settings.direct_paste_limit_mb,
         }
     }
 }
@@ -1155,13 +1159,14 @@ impl From<ClipboardSettings> for oink_clipboard::policy::Settings {
             send: settings.send,
             remove_ds_store: settings.remove_ds_store,
             dedupe: settings.dedupe,
+            direct_paste_limit_mb: settings.direct_paste_limit_mb,
         }
     }
 }
 impl Serialize for ClipboardSettings {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut fields = serializer.serialize_struct("ClipboardSettings", 9)?;
+        let mut fields = serializer.serialize_struct("ClipboardSettings", 10)?;
         fields.serialize_field("receive", &self.receive)?;
         fields.serialize_field("send", &self.send)?;
         fields.serialize_field("text", &true)?;
@@ -1171,6 +1176,7 @@ impl Serialize for ClipboardSettings {
         fields.serialize_field("custom", &true)?;
         fields.serialize_field("remove_ds_store", &self.remove_ds_store)?;
         fields.serialize_field("dedupe", &self.dedupe)?;
+        fields.serialize_field("direct_paste_limit_mb", &self.direct_paste_limit_mb)?;
         fields.end()
     }
 }
@@ -1322,6 +1328,9 @@ impl From<oink_clipboard::provider_preparation::PlaceholderPoolStatus> for FileP
 pub enum FileTransferPhase {
     Pending,
     Downloading,
+    /// Larger than the direct-paste limit; nothing is downloaded until the
+    /// user accepts the selection from the tray.
+    Waiting,
     Ready,
     Failed,
     Cancelled,

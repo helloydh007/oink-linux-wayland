@@ -146,6 +146,7 @@ pub fn backend_reason(error: &crate::ClipboardError) -> u16 {
         crate::ClipboardError::Unsupported => Unavailable::Unsupported as u16,
         crate::ClipboardError::ContentUnavailable(reason) => *reason as u16,
         crate::ClipboardError::FileProvider(reason) => 256 + *reason as u16,
+        crate::ClipboardError::DeferredFiles { .. } => 512,
         _ => Unavailable::ReadFailed as u16,
     }
 }

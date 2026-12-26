@@ -10,6 +10,7 @@
 
 use std::{
     path::{Path, PathBuf},
+    process::Child,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -18,7 +19,9 @@ use std::{
 };
 
 use oink_agent::{
-    api::{AgentApi, ApiError, Reply, Request},
+    api::{
+        AgentApi, ApiError, ApiEvent, FileTransferPhase, FileTransferStatus, Reply, Request,
+    },
     remote::RemoteApi,
 };
 use serde_json::Value;
@@ -32,6 +35,10 @@ use crate::boot::BootInfo;
 
 const EVENT: &str = "agent-event";
 const TRAY_ID: &str = "oink";
+/// A main window hidden this long releases its page; the next show reloads it.
+const RELEASE_AFTER: Duration = Duration::from_secs(120);
+const RELEASE_CHECK: Duration = Duration::from_secs(30);
+const RELEASED_PAGE: &str = "about:blank";
 
 struct BackendState {
     api: Option<Arc<dyn AgentApi>>,
@@ -40,7 +47,31 @@ struct BackendState {
     ready: AtomicBool,
     starting: AtomicBool,
     tray: Mutex<Option<TrayIcon>>,
+    deferred: Mutex<Deferred>,
+    page: Mutex<Page>,
     _ui_lock: Option<oink_agent::instance::InstanceLock>,
+}
+
+/// What the tray knows about an incoming file selection that is over the
+/// direct-paste limit and so waits for the user.
+#[derive(Default)]
+struct Deferred {
+    offer: Option<Offer>,
+    /// The offer the user received from the tray; its outcome is announced.
+    accepted: Option<String>,
+}
+
+#[derive(Clone)]
+struct Offer {
+    id: String,
+    files: usize,
+    total: u64,
+}
+
+/// The main window's page: loaded, or released while the window is hidden.
+enum Page {
+    Live { hidden_at: Option<Instant> },
+    Released(String),
 }
 
 pub fn run() {
@@ -76,6 +107,8 @@ pub fn run() {
             ready: AtomicBool::new(ready),
             starting: AtomicBool::new(false),
             tray: Mutex::new(None),
+            deferred: Mutex::new(Deferred::default()),
+            page: Mutex::new(Page::Live { hidden_at: None }),
             _ui_lock: ui_lock,
         })
         .invoke_handler(tauri::generate_handler![
@@ -114,8 +147,11 @@ pub fn run() {
                 api.subscribe(Arc::new(move |event| {
                     // The single-instance path asks the running backend to show
                     // its window; the shell owns that window, not the WebView.
-                    if matches!(event, oink_agent::api::ApiEvent::ShowWindow) {
-                        show_main(&handle);
+                    if matches!(event, ApiEvent::ShowWindow) {
+                        reveal_main(&handle);
+                    }
+                    if let ApiEvent::FileTransfer(transfer) = &event {
+                        file_transfer(&handle, transfer.as_ref());
                     }
                     if let Err(error) = handle.emit(EVENT, event) {
                         tracing::debug!(%error, "could not forward backend event");
@@ -154,7 +190,10 @@ pub fn run() {
                         match end {
                             // A lagging subscription is replaced; events in
                             // between were lost, so subscribe and reload again.
-                            oink_agent::remote::EventsEnd::Lagged => continue,
+                            oink_agent::remote::EventsEnd::Lagged => {
+                                std::thread::sleep(Duration::from_millis(250));
+                                continue;
+                            }
                             // A different build owns the endpoint, or the backend
                             // is intentionally stopping: do not reconnect.
                             oink_agent::remote::EventsEnd::BuildMismatch
@@ -173,6 +212,17 @@ pub fn run() {
             // reads, so changes during load are already queued as events.
             let _ = connected_rx.recv_timeout(Duration::from_secs(5));
             open_view(&app.handle().clone(), "main")?;
+            std::thread::Builder::new()
+                .name("oink-page".into())
+                .spawn({
+                    let handle = app.handle().clone();
+                    move || {
+                        loop {
+                            std::thread::sleep(RELEASE_CHECK);
+                            release_hidden_page(&handle);
+                        }
+                    }
+                })?;
             match install_tray(app) {
                 Ok(tray) => {
                     *app.state::<BackendState>()
@@ -202,7 +252,7 @@ pub fn run() {
                     // Closing the window keeps sharing alive in the tray; the
                     // tray menu is the explicit Quit path.
                     api.prevent_close();
-                    let _ = window.hide();
+                    hide_main(window.app_handle());
                 } else {
                     let remote = window.app_handle().state::<BackendState>().remote.clone();
                     std::thread::spawn(move || {
@@ -232,13 +282,27 @@ fn ensure_backend(data_dir: &Path) -> bool {
         command.env("OINK_HOME", home);
     }
     match oink_agent::backend::launch::spawn_detached(&mut command) {
-        Ok(child) => tracing::info!(pid = child.id(), "spawned Linux backend"),
+        Ok(child) => {
+            tracing::info!(pid = child.id(), "spawned Linux backend");
+            reap(child);
+        }
         Err(error) => {
             tracing::error!(%error, "could not spawn Linux backend");
             return false;
         }
     }
     wait_ipc(data_dir, Duration::from_secs(10))
+}
+
+/// Waits for a child this process spawned and then forgot, so it does not
+/// linger as a zombie. Detached helpers keep their own session; they are
+/// still ours to reap.
+fn reap(mut child: Child) {
+    let _ = std::thread::Builder::new()
+        .name("oink-reap".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
 }
 
 fn wait_ipc(data_dir: &Path, timeout: Duration) -> bool {
@@ -259,8 +323,12 @@ fn open_view(app: &AppHandle, view: &str) -> tauri::Result<()> {
         _ => ("main", 1100.0, 760.0),
     };
     if let Some(window) = app.get_webview_window(label) {
-        let _ = window.show();
-        let _ = window.set_focus();
+        if label == "main" {
+            reveal_main(app);
+        } else {
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
         return Ok(());
     }
     let url = format!("index.html?view={view}");
@@ -270,26 +338,121 @@ fn open_view(app: &AppHandle, view: &str) -> tauri::Result<()> {
         .min_inner_size(640.0, 480.0)
         .visible(true);
     builder.build()?;
+    if label == "main" {
+        // A window built after its predecessor was destroyed loads fresh.
+        if let Some(state) = app.try_state::<BackendState>() {
+            *state
+                .page
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = Page::Live { hidden_at: None };
+        }
+    }
     Ok(())
 }
 
-/// Brings the main window back from the tray or a second launch.
-fn show_main(app: &AppHandle) {
+/// Shows the main window, reloading its page first if it was released.
+fn reveal_main(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        if let Err(error) = open_view(app, "main") {
+            tracing::warn!(%error, "could not open the main window");
+        }
+        return;
+    };
+    let released = match app.try_state::<BackendState>() {
+        Some(state) => {
+            let mut page = state.page.lock().unwrap_or_else(|error| error.into_inner());
+            match std::mem::replace(&mut *page, Page::Live { hidden_at: None }) {
+                Page::Released(url) => Some(url),
+                Page::Live { .. } => None,
+            }
+        }
+        None => None,
+    };
+    if let Some(url) = released {
+        match serde_json::to_string(&url) {
+            Ok(literal) => match window.eval(format!("location.replace({literal})")) {
+                // Loading continues while the window shows.
+                Ok(()) => tracing::info!(%url, "reloading the released main page"),
+                Err(error) => tracing::warn!(%error, "could not restore the main page"),
+            },
+            Err(error) => tracing::warn!(%error, "could not quote the main page address"),
+        }
+    }
+    let _ = window.show();
+    let _ = window.unminimize();
+    let _ = window.set_focus();
+}
+
+/// Hides to the tray and starts the page's release timer.
+fn hide_main(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
-    } else if let Err(error) = open_view(app, "main") {
-        tracing::warn!(%error, "could not open the main window");
+        let _ = window.hide();
+    }
+    if let Some(state) = app.try_state::<BackendState>() {
+        *state.page.lock().unwrap_or_else(|error| error.into_inner()) =
+            Page::Live { hidden_at: Some(Instant::now()) };
+    }
+}
+
+/// Releases the hidden main window's page after a quiet period. A page that
+/// nobody looks at keeps its DOM, scripts and caches resident, which was the
+/// largest share of this process while the window sat in the tray.
+fn release_hidden_page(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let Some(state) = app.try_state::<BackendState>() else {
+        return;
+    };
+    let lock = || state.page.lock().unwrap_or_else(|error| error.into_inner());
+    let started = match &*lock() {
+        Page::Live { hidden_at: Some(at) } if at.elapsed() >= RELEASE_AFTER => *at,
+        _ => return,
+    };
+    // Window getters wait for the main thread, which takes this lock when
+    // the window is shown: never hold it across a getter or `eval`.
+    if window.is_visible().unwrap_or(true) {
+        if let Page::Live { hidden_at } = &mut *lock()
+            && *hidden_at == Some(started)
+        {
+            *hidden_at = None;
+        }
+        return;
+    }
+    let Ok(url) = window.url() else {
+        return;
+    };
+    if url.as_str() == RELEASED_PAGE {
+        return;
+    }
+    {
+        let mut page = lock();
+        // A show request may have raced the getters above.
+        match &*page {
+            Page::Live { hidden_at: Some(at) } if *at == started => {}
+            _ => return,
+        }
+        // Marked released before navigating: a show request that races this
+        // thread restores the page, and both navigations run in dispatch order.
+        *page = Page::Released(url.to_string());
+    }
+    // `replace` keeps the old page out of the back-forward cache.
+    match window.eval(format!("location.replace({RELEASED_PAGE:?})")) {
+        Ok(()) => tracing::info!(%url, "released the hidden main page"),
+        Err(error) => {
+            tracing::debug!(%error, "could not release the hidden main page");
+            let mut page = lock();
+            if matches!(&*page, Page::Released(restore) if restore == url.as_str()) {
+                *page = Page::Live { hidden_at: None };
+            }
+        }
     }
 }
 
 /// StatusNotifierItem tray through libayatana-appindicator. Left click opens
 /// the menu on most Linux hosts; the menu's first item shows the window.
 fn install_tray(app: &tauri::App) -> tauri::Result<TrayIcon> {
-    let show = MenuItem::with_id(app, "show", "显示 Oink", true, None::<&str>)?;
-    let quit_item = MenuItem::with_id(app, "quit", "退出 Oink", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &quit_item])?;
+    let menu = tray_menu(app.handle(), None)?;
     let icon = app
         .default_window_icon()
         .cloned()
@@ -297,13 +460,15 @@ fn install_tray(app: &tauri::App) -> tauri::Result<TrayIcon> {
             tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png"))
                 .expect("embedded tray icon decodes")
         });
-    TrayIconBuilder::with_id(TRAY_ID)
+    let tray = TrayIconBuilder::with_id(TRAY_ID)
         .icon(icon)
         .tooltip("Oink")
         .menu(&menu)
         .show_menu_on_left_click(true)
         .on_menu_event(|app, event| match event.id.as_ref() {
-            "show" => show_main(app),
+            "show" => reveal_main(app),
+            "receive" => decide(app, Request::FetchClipboardFiles),
+            "ignore" => decide(app, Request::CancelClipboardFiles),
             "quit" => quit(app),
             _ => {}
         })
@@ -314,10 +479,203 @@ fn install_tray(app: &tauri::App) -> tauri::Result<TrayIcon> {
                 ..
             } = event
             {
-                show_main(tray.app_handle());
+                reveal_main(tray.app_handle());
             }
         })
-        .build(app)
+        .build(app)?;
+    Ok(tray)
+}
+
+/// Showing the window and quitting are always there; while a selection waits,
+/// receiving or ignoring it sits between them.
+fn tray_menu<M: Manager<tauri::Wry>>(manager: &M, offer: Option<&Offer>) -> tauri::Result<Menu<tauri::Wry>> {
+    let show = MenuItem::with_id(manager, "show", "显示 Oink", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(manager, "quit", "退出 Oink", true, None::<&str>)?;
+    match offer {
+        Some(offer) => {
+            let receive = MenuItem::with_id(
+                manager,
+                "receive",
+                format!("接收文件：{} 个，{}", offer.files, size_label(offer.total)),
+                true,
+                None::<&str>,
+            )?;
+            let ignore = MenuItem::with_id(manager, "ignore", "忽略这次文件", true, None::<&str>)?;
+            Menu::with_items(manager, &[&show, &receive, &ignore, &quit_item])
+        }
+        None => Menu::with_items(manager, &[&show, &quit_item]),
+    }
+}
+
+/// Replaces the tray menu for the current offer. Every menu call blocks on the
+/// main thread, so the state lock is released before any of them.
+fn set_tray_menu(app: &AppHandle) {
+    let state = app.state::<BackendState>();
+    let (tray, offer) = {
+        let tray = state
+            .tray
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let offer = state
+            .deferred
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .offer
+            .clone();
+        (tray, offer)
+    };
+    let Some(tray) = tray else {
+        return;
+    };
+    match tray_menu(app, offer.as_ref()) {
+        Ok(menu) => {
+            if let Err(error) = tray.set_menu(Some(menu)) {
+                tracing::warn!(%error, "could not update the tray menu");
+            }
+        }
+        Err(error) => tracing::warn!(%error, "could not build the tray menu"),
+    }
+}
+
+/// Keeps the tray and the desktop informed about the incoming selection. One
+/// over the direct-paste limit is not downloaded; it waits in the tray until
+/// the user receives or ignores it, or another clipboard content replaces it.
+fn file_transfer(app: &AppHandle, transfer: Option<&FileTransferStatus>) {
+    let state = app.state::<BackendState>();
+    let mut deferred = state
+        .deferred
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut notice = None;
+    let rebuild;
+    match transfer.filter(|status| status.phase == FileTransferPhase::Waiting) {
+        Some(status) => {
+            let fresh = deferred
+                .offer
+                .as_ref()
+                .is_none_or(|offer| offer.id != status.id);
+            deferred.offer = Some(Offer {
+                id: status.id.clone(),
+                files: status.files,
+                total: status.total,
+            });
+            rebuild = true;
+            if fresh {
+                tracing::info!(
+                    id = %status.id,
+                    files = status.files,
+                    bytes = status.total,
+                    "file selection waits for the user"
+                );
+                notice = Some((
+                    format!("{} 发来 {} 个文件", status.from_name, status.files),
+                    format!(
+                        "共 {}，超过直接粘贴上限，尚未下载。点托盘图标选“接收文件”，或等新的剪贴板内容替换它。",
+                        size_label(status.total)
+                    ),
+                ));
+            }
+        }
+        None => {
+            rebuild = deferred.offer.take().is_some();
+            if let Some(status) = transfer {
+                if deferred.accepted.as_deref() == Some(status.id.as_str()) {
+                    deferred.accepted = None;
+                    notice = match status.phase {
+                        FileTransferPhase::Ready => Some((
+                            "文件已就绪，可以直接粘贴".to_owned(),
+                            format!(
+                                "来自 {} 的 {} 个文件，{}",
+                                status.from_name,
+                                status.files,
+                                size_label(status.total)
+                            ),
+                        )),
+                        FileTransferPhase::Failed => Some((
+                            "文件接收失败".to_owned(),
+                            status
+                                .message
+                                .clone()
+                                .filter(|message| !message.is_empty())
+                                .unwrap_or_else(|| "原因见诊断日志".to_owned()),
+                        )),
+                        _ => None,
+                    };
+                }
+            }
+        }
+    }
+    drop(deferred);
+    if rebuild {
+        let handle = app.clone();
+        if let Err(error) = app.run_on_main_thread(move || set_tray_menu(&handle)) {
+            tracing::debug!(%error, "could not schedule the tray menu");
+        }
+    }
+    if let Some((summary, body)) = notice {
+        notify(summary, body);
+    }
+}
+
+/// Answers a waiting selection from the tray. The request is a blocking IPC
+/// round trip, so it leaves the main thread at once.
+fn decide(app: &AppHandle, request: Request) {
+    let state = app.state::<BackendState>();
+    let Some(api) = state.api.clone() else {
+        return;
+    };
+    if matches!(request, Request::FetchClipboardFiles) {
+        if let Ok(mut deferred) = state.deferred.lock() {
+            deferred.accepted = deferred.offer.as_ref().map(|offer| offer.id.clone());
+        }
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Err(error) = oink_agent::api::dispatch(api.as_ref(), request) {
+            tracing::warn!(%error, "tray file decision failed");
+        }
+    });
+}
+
+/// One desktop notification through the session bus, off the calling thread.
+fn notify(summary: String, body: String) {
+    tauri::async_runtime::spawn(async move {
+        if let Err(error) = notify_dbus(&summary, &body).await {
+            tracing::debug!(%error, summary = %summary, "desktop notification unavailable");
+        }
+    });
+}
+
+async fn notify_dbus(summary: &str, body: &str) -> zbus::Result<()> {
+    let connection = zbus::Connection::session().await?;
+    let notifications = zbus::Proxy::new(
+        &connection,
+        "org.freedesktop.Notifications",
+        "/org/freedesktop/Notifications",
+        "org.freedesktop.Notifications",
+    )
+    .await?;
+    let actions: Vec<&str> = Vec::new();
+    let hints: std::collections::HashMap<&str, zbus::Variant<'static>> = std::collections::HashMap::new();
+    // A fresh notification each time (replaces_id 0), at the desktop's own
+    // expiry (timeout −1).
+    let _: u32 = notifications
+        .call("Notify", &("Oink", 0u32, "Oink", summary, body, actions, hints, -1i32))
+        .await?;
+    Ok(())
+}
+
+fn size_label(bytes: u64) -> String {
+    const MB: u64 = 1024 * 1024;
+    if bytes >= 1024 * MB {
+        format!("{:.1} GB", bytes as f64 / (1024.0 * MB as f64))
+    } else if bytes >= MB {
+        format!("{:.1} MB", bytes as f64 / MB as f64)
+    } else if bytes >= 1024 {
+        format!("{} KB", bytes / 1024)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 #[tauri::command]
@@ -424,7 +782,7 @@ fn shell_close(app: AppHandle, window: tauri::WebviewWindow) {
             .map(|tray| tray.is_some())
             .unwrap_or(false);
         if has_tray {
-            let _ = window.hide();
+            hide_main(&app);
         } else {
             quit(&app);
         }
@@ -547,6 +905,6 @@ fn spawn_open(target: &str) -> Result<(), String> {
     std::process::Command::new("xdg-open")
         .arg(target)
         .spawn()
-        .map(|_| ())
+        .map(|child| reap(child))
         .map_err(|error| error.to_string())
 }

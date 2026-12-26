@@ -124,6 +124,12 @@ pub trait Provider: Send + Sync + 'static {
     fn namespace(&self) -> Option<Arc<dyn namespace::Namespace>> {
         None
     }
+    /// Bytes this provider keeps in memory for one clipboard generation. A
+    /// native provider holds none; an in-memory one reports what a registry
+    /// retains while it keeps the generation.
+    fn resident_bytes(&self) -> u64 {
+        0
+    }
     fn cancel(&self) {}
 }
 

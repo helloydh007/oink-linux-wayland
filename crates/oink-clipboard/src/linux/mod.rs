@@ -8,16 +8,21 @@
 //! - watches the regular selection, reads the portable MIME types, and keeps
 //!   one immutable snapshot plus a monotonically increasing change counter;
 //! - publishes remote content by serving one best representation (text, HTML,
-//!   RTF, PNG, or a file URI list) through the same protocol.
+//!   RTF, PNG, or a file URI list) through the same protocol;
+//! - copies received files into the cache before they can be pasted, within
+//!   the direct-paste limit, and keeps that cache bounded.
 //!
 //! Wayland selections carry no change counter and no multi-item structure:
 //! one selection is one item with several MIME representations. Rich text is
 //! therefore published as a single representation (the alias set for text is
 //! still offered), and files are exposed as `text/uri-list`.
 
+mod clipboard_files;
+
 use std::{
     collections::HashMap,
     io::Read,
+    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -28,15 +33,15 @@ use std::{
 use oink_foundation::{
     clipboard::{ClipData, ClipPlatform, ClipSnapshot, FileEntry, Sensitivity},
     content::{
-        ClipId, ContentItem, ItemId, Medium, NativeFormat, NodeId, OfferId, Representation, RepresentationData,
-        RepresentationId, StandardFormat,
+        ClipId, ContentItem, ContentSize, ItemId, Medium, NativeFormat, NodeId, OfferId, Representation,
+        RepresentationData, RepresentationId, StandardFormat,
     },
 };
 use tracing::{debug, info, warn};
 use wl_clipboard_rs::watch::{ClipboardEvent, ClipboardType, Watcher};
 
 use crate::{
-    ClipboardBackend, ClipboardError, NativeSpec,
+    ClipboardBackend, ClipboardError, FileProgress, NativeSpec,
     content::{
         self, Provider, Translator,
         namespace::{Local, Namespace},
@@ -51,8 +56,15 @@ const MAX_CLIP_BYTES: u64 = 32 * 1024 * 1024;
 /// `text/uri-list`, because Wayland has no lazy clipboard-file API. Bound that
 /// eager work per selection; anything larger stays unpublishable with a warning.
 /// 8 GiB covers ordinary archives and disk images while still keeping a stray
-/// huge copy from filling the cache disk.
+/// huge copy from filling the cache disk. A selection larger than the
+/// direct-paste limit (see [`crate::direct_paste_limit_bytes`]) is copied only
+/// after the user accepts it.
 const MAX_RECEIVED_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+/// Largest representation carried inside the inventory. A bigger one is served
+/// on demand, which is also what the wire does with every inline block past
+/// `RELIABLE_INLINE`, so cloned inventories stay small and each payload is
+/// held once.
+const INLINE_BYTES: usize = oink_protocol::v1::limits::RELIABLE_INLINE;
 
 const TEXT_MIMES: &[&str] = &["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "STRING", "TEXT"];
 const HTML_MIMES: &[&str] = &["text/html", "text/html;charset=utf-8"];
@@ -347,35 +359,83 @@ fn parse_uri_list(bytes: &[u8]) -> Vec<FileEntry> {
     entries
 }
 
-/// In-memory provider for the snapshot captured from Wayland.
-struct MemoryProvider {
-    inventory: Inventory,
-    bytes: HashMap<RepresentationId, Vec<u8>>,
-    files: Option<Arc<Local>>,
+/// Payload of one representation of the current selection.
+enum Bytes {
+    /// Bytes that exist only in the clipboard owner's memory.
+    Memory(Arc<Vec<u8>>),
+    /// A local file behind a copied selection; read when a peer asks for it.
+    File { path: PathBuf, size: u64 },
 }
 
-fn wayland_inventory(items: &[ClipData]) -> Inventory {
-    let mut representations = Vec::new();
-    let mut bytes = HashMap::new();
-    let mut next = 0u32;
-    let mut push = |format: &str, standard: StandardFormat, data: Vec<u8>| {
-        let id = RepresentationId(next);
-        next += 1;
-        representations.push(Representation {
+/// Reader over shared bytes. It copies only into the caller's buffer, so an
+/// open costs nothing regardless of the payload size.
+struct Shared {
+    data: Arc<Vec<u8>>,
+    offset: usize,
+}
+
+impl Read for Shared {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let start = self.offset.min(self.data.len());
+        let count = (self.data.len() - start).min(buf.len());
+        buf[..count].copy_from_slice(&self.data[start..start + count]);
+        self.offset = start + count;
+        Ok(count)
+    }
+}
+
+/// Appends representations while parking large payloads outside the inventory.
+struct Builder<'a> {
+    representations: Vec<Representation>,
+    bytes: &'a mut HashMap<RepresentationId, Bytes>,
+    next: u32,
+}
+
+impl Builder<'_> {
+    fn push(&mut self, format: &str, standard: StandardFormat, payload: Bytes) {
+        let id = RepresentationId(self.next);
+        self.next += 1;
+        let data = match payload {
+            Bytes::Memory(data) if data.len() <= INLINE_BYTES => {
+                RepresentationData::Inline(Arc::try_unwrap(data).unwrap_or_else(|data| data.as_ref().clone()))
+            }
+            Bytes::Memory(data) => {
+                let size = data.len() as u64;
+                self.bytes.insert(id, Bytes::Memory(data));
+                RepresentationData::Reader {
+                    size: ContentSize::Known(size),
+                }
+            }
+            Bytes::File { path, size } => {
+                self.bytes.insert(id, Bytes::File { path, size });
+                RepresentationData::Reader {
+                    size: ContentSize::Known(size),
+                }
+            }
+        };
+        self.representations.push(Representation {
             id,
             format: NativeFormat::Unknown(format!("wayland:{format}")),
             medium: Medium::Bytes,
             aspect: 1,
             index: -1,
             standard: Some(standard),
-            data: RepresentationData::Inline(data.clone()),
+            data,
         });
-        bytes.insert(id, data);
+    }
+}
+
+fn wayland_inventory(items: &[ClipData], bytes: &mut HashMap<RepresentationId, Bytes>) -> Inventory {
+    let mut builder = Builder {
+        representations: Vec::new(),
+        bytes,
+        next: 0,
     };
     let has_files = items.iter().any(|item| matches!(item, ClipData::Files(_)));
     // A file manager's image/png flavor for a copied PNG file is usually a
-    // small thumbnail, not the image. Read the file itself first; that
-    // representation must win the MIME dedupe on the receiving side.
+    // small thumbnail, not the image. Offer the file itself first; that
+    // representation must win the MIME dedupe on the receiving side. It is
+    // read when a peer asks, never held for the life of the selection.
     let mut has_png_file = false;
     for item in items {
         let ClipData::Files(entries) = item else { continue };
@@ -387,14 +447,19 @@ fn wayland_inventory(items: &[ClipData]) -> Inventory {
             {
                 continue;
             }
-            has_png_file = true;
             let Ok(metadata) = std::fs::metadata(path) else { continue };
             if !metadata.is_file() || metadata.len() > MAX_CLIP_BYTES {
                 continue;
             }
-            if let Ok(image) = std::fs::read(path) {
-                push("image/png", StandardFormat::Png, image);
-            }
+            has_png_file = true;
+            builder.push(
+                "image/png",
+                StandardFormat::Png,
+                Bytes::File {
+                    path: path.to_path_buf(),
+                    size: metadata.len(),
+                },
+            );
         }
     }
     for item in items {
@@ -413,12 +478,28 @@ fn wayland_inventory(items: &[ClipData]) -> Inventory {
             {
                 continue;
             }
-            ClipData::Text(text) => push("text/plain", StandardFormat::Text, text.clone().into_bytes()),
-            ClipData::Html(html) => push("text/html", StandardFormat::Html, html.clone().into_bytes()),
-            ClipData::Rtf(rtf) => push("application/rtf", StandardFormat::Rtf, rtf.clone()),
-            // A copied PNG file already contributed its own bytes above.
+            ClipData::Text(text) => builder.push(
+                "text/plain",
+                StandardFormat::Text,
+                Bytes::Memory(Arc::new(text.clone().into_bytes())),
+            ),
+            ClipData::Html(html) => builder.push(
+                "text/html",
+                StandardFormat::Html,
+                Bytes::Memory(Arc::new(html.clone().into_bytes())),
+            ),
+            ClipData::Rtf(rtf) => builder.push(
+                "application/rtf",
+                StandardFormat::Rtf,
+                Bytes::Memory(Arc::new(rtf.clone())),
+            ),
+            // A copied PNG file already contributed its own representation above.
             ClipData::Png(_) if has_png_file => {}
-            ClipData::Png(png) => push("image/png", StandardFormat::Png, png.clone()),
+            ClipData::Png(png) => builder.push(
+                "image/png",
+                StandardFormat::Png,
+                Bytes::Memory(Arc::new(png.clone())),
+            ),
             // No text/uri-list: its file:// URLs name source-machine paths.
             // The provider's file namespace carries the actual files.
             ClipData::Files(_) => {}
@@ -434,14 +515,14 @@ fn wayland_inventory(items: &[ClipData]) -> Inventory {
             generation: 0,
         },
         platform: ClipPlatform::Unknown,
-        items: if representations.is_empty() {
+        items: if builder.representations.is_empty() {
             Vec::new()
         } else {
             vec![ContentItem {
                 id: ItemId(0),
                 virtual_files: false,
                 file: None,
-                representations,
+                representations: builder.representations,
             }]
         },
         roots: Vec::new(),
@@ -461,9 +542,17 @@ fn uri_encode(value: &str) -> String {
     out
 }
 
+/// In-memory provider for the snapshot captured from Wayland.
+struct MemoryProvider {
+    inventory: Arc<Inventory>,
+    bytes: HashMap<RepresentationId, Bytes>,
+    files: Option<Arc<Local>>,
+}
+
 impl MemoryProvider {
     fn new(items: Vec<ClipData>) -> Self {
-        let mut inventory = wayland_inventory(&items);
+        let mut bytes = HashMap::new();
+        let mut inventory = wayland_inventory(&items, &mut bytes);
         let mut roots = Vec::new();
         for item in &items {
             let ClipData::Files(entries) = item else { continue };
@@ -505,17 +594,8 @@ impl MemoryProvider {
             }
             inventory = inventory.with_roots(files.roots());
         }
-        let bytes = inventory
-            .items
-            .iter()
-            .flat_map(|item| &item.representations)
-            .filter_map(|rep| match &rep.data {
-                RepresentationData::Inline(data) => Some((rep.id, data.clone())),
-                _ => None,
-            })
-            .collect();
         Self {
-            inventory,
+            inventory: Arc::new(inventory),
             bytes,
             files,
         }
@@ -524,21 +604,50 @@ impl MemoryProvider {
 
 impl Provider for MemoryProvider {
     fn inventory(&self) -> Inventory {
-        self.inventory.clone()
+        (*self.inventory).clone()
     }
 
+    /// Readers share the payload; nothing is copied to serve a request.
     fn open(&self, representation: RepresentationId) -> std::io::Result<crate::FileReader> {
-        let bytes = self
-            .bytes
-            .get(&representation)
-            .ok_or_else(|| content::unavailable(oink_foundation::content::Unavailable::NoSuchItem))?;
-        Ok(Box::new(std::io::Cursor::new(bytes.clone())))
+        match self.bytes.get(&representation) {
+            Some(Bytes::Memory(data)) => Ok(Box::new(Shared {
+                data: Arc::clone(data),
+                offset: 0,
+            })),
+            Some(Bytes::File { path, .. }) => Ok(Box::new(std::io::BufReader::with_capacity(
+                1024 * 1024,
+                std::fs::File::open(path)?,
+            ))),
+            None => self
+                .inventory
+                .items
+                .iter()
+                .flat_map(|item| &item.representations)
+                .find(|rep| rep.id == representation)
+                .and_then(|rep| match &rep.data {
+                    RepresentationData::Inline(data) => {
+                        Some(Box::new(std::io::Cursor::new(data.clone())) as crate::FileReader)
+                    }
+                    _ => None,
+                })
+                .ok_or_else(|| content::unavailable(oink_foundation::content::Unavailable::NoSuchItem)),
+        }
     }
 
     fn namespace(&self) -> Option<Arc<dyn Namespace>> {
         self.files
             .clone()
             .map(|files| files as Arc<dyn Namespace>)
+    }
+
+    fn resident_bytes(&self) -> u64 {
+        self.bytes
+            .values()
+            .filter_map(|payload| match payload {
+                Bytes::Memory(data) => Some(data.len() as u64),
+                Bytes::File { .. } => None,
+            })
+            .sum()
     }
 
     fn translator(&self) -> Arc<dyn Translator> {
@@ -627,15 +736,48 @@ impl ClipboardBackend for Backend {
 
     fn write_native_cancellable(
         &self,
-        mut spec: NativeSpec,
+        spec: NativeSpec,
         guard: crate::content::ReaderGuard,
         current: crate::content::ReaderGuard,
     ) -> Result<u64, ClipboardError> {
+        self.write_native_accepted(spec, guard, current, false, Arc::new(|_, _| {}))
+    }
+
+    fn write_native_accepted(
+        &self,
+        mut spec: NativeSpec,
+        guard: crate::content::ReaderGuard,
+        current: crate::content::ReaderGuard,
+        explicit: bool,
+        progress: FileProgress,
+    ) -> Result<u64, ClipboardError> {
         // Wayland has no lazy file descriptor/clipboard-file API: a paste needs
-        // real local paths. Materialize a received file selection once, then
+        // real local paths. Copy a received selection into the cache once, then
         // publish those paths. Local copies already carry local_path.
-        if spec.files.iter().any(|entry| entry.local_path.is_none()) {
-            materialize_received_files(&mut spec);
+        if spec.files.iter().any(|entry| entry.local_path.is_none())
+            && let Some(contents) = spec.file_contents.clone()
+        {
+            let limit = crate::direct_paste_limit_bytes();
+            if !explicit
+                && limit < MAX_RECEIVED_BYTES
+                && let Some(selection) = clipboard_files::selection_size(&*contents)
+                && selection.bytes > limit
+            {
+                debug!(
+                    files = selection.files,
+                    bytes = selection.bytes,
+                    limit,
+                    "received clipboard files wait for an accept"
+                );
+                return Err(ClipboardError::DeferredFiles {
+                    files: selection.files,
+                    bytes: selection.bytes,
+                    limit,
+                });
+            }
+            if clipboard_files::materialize(&mut spec, progress.as_ref()).is_some() {
+                self.prune_cache();
+            }
         }
         let mut candidates: Vec<(String, Vec<u8>)> = Vec::new();
         if let Some(uris) = file_uri_list(&spec.files) {
@@ -680,6 +822,12 @@ impl ClipboardBackend for Backend {
         self.publish_all(candidates, spec.sensitivity == Sensitivity::Concealed)
     }
 
+    /// Startup is the one moment the cache is trimmed without racing a copy of
+    /// this process.
+    fn initialize_store(&self, _data: std::path::PathBuf) {
+        self.prune_cache();
+    }
+
     fn watch(&self, on_change: crate::ChangeHandler) -> Result<(), ClipboardError> {
         self.state
             .handlers
@@ -695,141 +843,40 @@ impl ClipboardBackend for Backend {
     }
 }
 
+impl Backend {
+    /// Keeps the received-file cache within its budget. Files the clipboard
+    /// still names are pinned.
+    fn prune_cache(&self) {
+        let pinned: Vec<std::path::PathBuf> = self
+            .state
+            .snapshot
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                ClipData::Files(entries) => Some(entries),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|entry| entry.local_path.clone())
+            .collect();
+        clipboard_files::prune(
+            &oink_foundation::paths::cache_dir().join("clipboard-files"),
+            crate::received::now(),
+            &pinned,
+            clipboard_files::other_process_running,
+            clipboard_files::Retention::default(),
+        );
+    }
+}
+
 fn guard_check(guard: &crate::content::ReaderGuard) -> Result<(), ClipboardError> {
     guard().map_err(|_| ClipboardError::Busy)
 }
 
 fn current_check(current: &crate::content::ReaderGuard) -> Result<(), ClipboardError> {
     current().map_err(|_| ClipboardError::Busy)
-}
-
-fn materialize_received_files(spec: &mut NativeSpec) {
-    if spec.files.is_empty() {
-        return;
-    }
-    let Some(contents) = spec.file_contents.clone() else { return };
-    let Ok(Some(entries)) = contents.descriptor_entries() else { return };
-    let Ok(Some(nodes)) = contents.descriptor_nodes() else { return };
-    debug!(
-        entries = entries.len(),
-        nodes = nodes.len(),
-        roots = spec.files.len(),
-        "materializing received clipboard files"
-    );
-    if entries.len() != nodes.len() {
-        return;
-    }
-    let root = oink_foundation::paths::cache_dir()
-        .join("clipboard-files")
-        .join(format!("{}-{}", std::process::id(), crate::received::now()));
-    if std::fs::create_dir_all(&root).is_err() {
-        return;
-    }
-    let mut total = 0_u64;
-    let mut failed = false;
-    for (index, entry) in entries.iter().enumerate() {
-        let Some(relative) = safe_relative(&entry.path) else {
-            warn!(path = %entry.path, "received clipboard file has an unsafe path");
-            failed = true;
-            break;
-        };
-        let dest = root.join(&relative);
-        if entry.is_dir {
-            if std::fs::create_dir_all(&dest).is_err() {
-                failed = true;
-                break;
-            }
-            continue;
-        }
-        let remaining = MAX_RECEIVED_BYTES.saturating_sub(total);
-        if remaining == 0 {
-            warn!(
-                path = %entry.path,
-                cap = MAX_RECEIVED_BYTES,
-                "received clipboard selection exceeds the size cap"
-            );
-            failed = true;
-            break;
-        }
-        let Some(parent) = dest.parent() else {
-            failed = true;
-            break;
-        };
-        if std::fs::create_dir_all(parent).is_err() {
-            failed = true;
-            break;
-        }
-        let reader = match contents.open(index) {
-            Ok(reader) => reader,
-            Err(error) => {
-                warn!(index, path = %entry.path, %error, "received clipboard file open failed");
-                failed = true;
-                break;
-            }
-        };
-        let Ok(mut file) = std::fs::File::create(&dest) else {
-            failed = true;
-            break;
-        };
-        let mut limited = reader.take(remaining + 1);
-        match std::io::copy(&mut limited, &mut file) {
-            Ok(written) if written <= remaining => total += written,
-            Ok(written) => {
-                warn!(
-                    path = %entry.path,
-                    written,
-                    remaining,
-                    "received clipboard file exceeds the size cap"
-                );
-                drop(file);
-                let _ = std::fs::remove_file(&dest);
-                failed = true;
-                break;
-            }
-            Err(error) => {
-                warn!(path = %entry.path, %error, "received clipboard file read failed");
-                drop(file);
-                let _ = std::fs::remove_file(&dest);
-                failed = true;
-                break;
-            }
-        }
-    }
-    // A partially written selection must never look like a complete paste:
-    // publish either every selected file or none of them.
-    if failed {
-        let _ = std::fs::remove_dir_all(&root);
-    }
-    for entry in &mut spec.files {
-        if entry.local_path.is_some() || entry.path.contains('/') {
-            continue;
-        }
-        let dest = root.join(&entry.path);
-        if dest.exists() {
-            entry.local_path = Some(dest);
-        }
-    }
-    let materialized = spec.files.iter().filter(|entry| entry.local_path.is_some()).count();
-    if materialized == 0 {
-        let _ = std::fs::remove_dir_all(&root);
-        warn!(entries = entries.len(), "received clipboard files could not be materialized");
-    }
-    debug!(
-        failed,
-        materialized,
-        total, "received clipboard file materialization finished"
-    );
-}
-
-fn safe_relative(path: &str) -> Option<std::path::PathBuf> {
-    let mut out = std::path::PathBuf::new();
-    for part in path.split('/') {
-        if part.is_empty() || part == "." || part == ".." || part.contains('\\') || part.contains('\0') {
-            return None;
-        }
-        out.push(part);
-    }
-    (!out.as_os_str().is_empty()).then_some(out)
 }
 
 fn file_uri_list(files: &[FileEntry]) -> Option<Vec<u8>> {
@@ -898,130 +945,5 @@ impl Backend {
         }
         warn!("clipboard write did not produce a selection event in time");
         Ok(before)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::content::Translator;
-    use oink_foundation::content::{ContentSize, FileNode, NodeKind};
-
-    struct NoTranslator;
-    impl Translator for NoTranslator {
-        fn standard(&self, _: &Representation, _: &[u8]) -> std::io::Result<Vec<ClipData>> {
-            Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "test"))
-        }
-    }
-    struct NoContent;
-    impl Provider for NoContent {
-        fn inventory(&self) -> Inventory {
-            Inventory {
-                id: OfferId {
-                    clip: ClipId {
-                        origin: oink_foundation::DeviceId([0; 32]),
-                        seq: 0,
-                    },
-                    generation: 0,
-                },
-                platform: ClipPlatform::Unknown,
-                items: Vec::new(),
-                roots: Vec::new(),
-            }
-        }
-        fn open(&self, _: RepresentationId) -> std::io::Result<crate::FileReader> {
-            Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "test"))
-        }
-        fn translator(&self) -> Arc<dyn Translator> {
-            Arc::new(NoTranslator)
-        }
-    }
-    struct FakeFiles;
-    impl crate::FileContents for FakeFiles {
-        fn descriptor_entries(&self) -> std::io::Result<Option<Vec<FileEntry>>> {
-            Ok(Some(vec![
-                FileEntry {
-                    path: "dir".into(),
-                    is_dir: true,
-                    size: 0,
-                    modified_ms: None,
-                    local_path: None,
-                },
-                FileEntry {
-                    path: "dir/b.txt".into(),
-                    is_dir: false,
-                    size: 5,
-                    modified_ms: None,
-                    local_path: None,
-                },
-                FileEntry {
-                    path: "a.txt".into(),
-                    is_dir: false,
-                    size: 5,
-                    modified_ms: None,
-                    local_path: None,
-                },
-            ]))
-        }
-        fn descriptor_nodes(&self) -> std::io::Result<Option<Vec<FileNode>>> {
-            let node = |id, parent, name: &str, kind| FileNode {
-                id,
-                parent,
-                name: name.into(),
-                kind,
-                size: ContentSize::Known(5),
-                version: 1,
-                modified_ms: None,
-                exec_bits: None,
-            };
-            Ok(Some(vec![
-                node(NodeId(1), None, "dir", NodeKind::Directory),
-                node(NodeId(2), Some(NodeId(1)), "b.txt", NodeKind::File),
-                node(NodeId(3), None, "a.txt", NodeKind::File),
-            ]))
-        }
-        fn open(&self, index: usize) -> std::io::Result<Box<dyn std::io::Read + Send>> {
-            if index == 1 || index == 2 {
-                Ok(Box::new(std::io::Cursor::new(b"hello".to_vec())))
-            } else {
-                Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "directory"))
-            }
-        }
-    }
-
-    #[test]
-    fn materializes_received_file_roots_before_publishing_uris() {
-        let entry = |path: &str, is_dir: bool| FileEntry {
-            path: path.into(),
-            is_dir,
-            size: 0,
-            modified_ms: None,
-            local_path: None,
-        };
-        let mut spec = NativeSpec {
-            inventory: NoContent.inventory(),
-            contents: Arc::new(NoContent),
-            files: vec![entry("dir", true), entry("a.txt", false)],
-            file_contents: Some(Arc::new(FakeFiles)),
-            sensitivity: Sensitivity::Normal,
-        };
-        materialize_received_files(&mut spec);
-        let a = spec
-            .files
-            .iter()
-            .find(|entry| entry.path == "a.txt")
-            .and_then(|entry| entry.local_path.clone())
-            .expect("file root materialized");
-        let dir = spec
-            .files
-            .iter()
-            .find(|entry| entry.path == "dir")
-            .and_then(|entry| entry.local_path.clone())
-            .expect("directory root materialized");
-        assert_eq!(std::fs::read(&a).unwrap(), b"hello");
-        assert_eq!(std::fs::read(dir.join("b.txt")).unwrap(), b"hello");
-        let uris = String::from_utf8(file_uri_list(&spec.files).unwrap()).unwrap();
-        assert!(uris.contains("file:///"));
-        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 }

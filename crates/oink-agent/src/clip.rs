@@ -27,6 +27,8 @@ mod clock;
 #[cfg(all(test, debug_assertions))]
 mod dedupe_tests;
 #[cfg(all(test, debug_assertions))]
+mod deferred_tests;
+#[cfg(all(test, debug_assertions))]
 mod fetch_tests;
 #[cfg(all(test, debug_assertions))]
 mod health_tests;
@@ -62,6 +64,9 @@ struct Publication {
     materialized: bool,
     provider_unavailable: bool,
     requires_enable: bool,
+    /// File roots the direct-paste limit held back: count, bytes and the
+    /// limit they exceeded. Any non-file part was still published.
+    deferred: Option<(usize, u64, u64)>,
     result: Result<u64, oink_clipboard::ClipboardError>,
 }
 enum Input {
@@ -74,6 +79,12 @@ enum Input {
         Option<CapturedIdentity>,
     ),
     Progress(ClipId, oink_clipboard::store::BatchId, content::TransferProgress),
+    /// Bytes of a received file selection copied into the local cache so far.
+    Copying {
+        id: ClipId,
+        done: u64,
+        total: u64,
+    },
     Applied {
         id: ClipId,
         ticket: Arc<WriteTicket>,
@@ -147,18 +158,21 @@ impl ClipHandle {
         if *current == settings {
             return;
         }
-        // Deduplication is read at each capture: toggling it must not revoke
-        // and re-announce the current clipboard like a sharing change does.
-        let dedupe_only = ClipboardSettings {
+        // Deduplication and the direct-paste limit are read when a received
+        // selection is published: changing either must not revoke and
+        // re-announce the current clipboard like a sharing change does.
+        let publication_only = ClipboardSettings {
             dedupe: settings.dedupe,
+            direct_paste_limit_mb: settings.direct_paste_limit_mb,
             ..*current
         } == settings;
-        if !dedupe_only {
+        oink_clipboard::set_direct_paste_limit_mb(settings.direct_paste_limit_mb);
+        if !publication_only {
             self.shared.generation.fetch_add(1, Ordering::AcqRel);
         }
         *current = settings;
         drop(current);
-        if !dedupe_only {
+        if !publication_only {
             self.reconfigure();
         }
     }
@@ -260,6 +274,12 @@ struct Task {
     cancelled: Option<ClipId>,
     provider_retry: Option<ClipId>,
     fetch_requested: Option<ClipId>,
+    /// The current offer is larger than the direct-paste limit and waits for
+    /// an accept; nothing of it has been copied.
+    deferred: Option<ClipId>,
+    /// The user accepted `deferred`; the next publication of that offer may
+    /// copy the whole selection.
+    accepted: Option<ClipId>,
     native_write: Option<NativeWrite>,
     queued_write: Option<(ClipId, oink_clipboard::NativeSpec)>,
     /// Content identity of the native clipboard (`clipboard_dedupe`). Known
@@ -404,6 +424,8 @@ impl Task {
         self.cancel_native_write();
         self.fetch_requested = None;
         self.provider_retry = None;
+        self.deferred = None;
+        self.accepted = None;
         self.remote_scope = None;
         self.cancelled = None;
         self.copy_report = crate::telemetry::producer().and_then(|p| p.stamp());
@@ -938,6 +960,7 @@ impl Task {
             .map(|(_, stamp)| stamp);
         let backend = self.backend.clone();
         let before = backend.change_count();
+        let accepted = self.accepted == Some(id);
         let policy = self.shared.receive_policy.publication_guard();
         let tx = self.tx.clone();
         tokio::task::spawn_blocking(move || {
@@ -962,17 +985,37 @@ impl Task {
             });
             let mut inventory = spec.inventory.clone();
             let mut files = !spec.files.is_empty();
-            let materialized = files && spec.file_contents.is_none();
+            let mut materialized = files && spec.file_contents.is_none();
+            let uncopied = spec.files.iter().any(|entry| entry.local_path.is_none());
             let non_files = spec.clone().without_files().ok().flatten();
+            let progress: oink_clipboard::FileProgress = {
+                let tx = tx.clone();
+                Arc::new(move |done, total| {
+                    let _ = tx.send(Input::Copying { id, done, total });
+                })
+            };
             copy_event(
                 Some(inventory.id),
                 oink_clipboard::copy_diagnostics::Stage::DeclareBegin,
                 before,
             );
             let mut result = if ticket.valid.load(Ordering::Acquire) {
-                backend.write_native_cancellable(spec, guard.clone(), current.clone())
+                backend.write_native_accepted(spec, guard.clone(), current.clone(), accepted, progress)
             } else {
                 Err(oink_clipboard::ClipboardError::Busy)
+            };
+            #[cfg(target_os = "linux")]
+            {
+                // Linux copies a received selection inside the publication.
+                materialized |= uncopied && result.is_ok();
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = uncopied;
+            let deferred = match &result {
+                Err(oink_clipboard::ClipboardError::DeferredFiles { files, bytes, limit }) => {
+                    Some((*files, *bytes, *limit))
+                }
+                _ => None,
             };
             let provider_unavailable = matches!(
                 &result,
@@ -984,7 +1027,9 @@ impl Task {
                 Err(oink_clipboard::ClipboardError::FileProviderUnavailable) => true,
                 _ => false,
             };
-            if provider_unavailable && let Some(non_files) = non_files {
+            // Text and images of the same offer are not held back with the
+            // files, exactly as when a native file provider refuses.
+            if (provider_unavailable || deferred.is_some()) && let Some(non_files) = non_files {
                 inventory = non_files.inventory.clone();
                 files = false;
                 result = backend.write_native_cancellable(non_files, guard, current);
@@ -1023,6 +1068,7 @@ impl Task {
                     materialized,
                     provider_unavailable,
                     requires_enable,
+                    deferred,
                     result,
                 },
             });
@@ -1066,6 +1112,11 @@ impl Task {
                         ));
                     }
                 }
+                // Nothing was copied: the offer had no other part.
+                Err(oink_clipboard::ClipboardError::DeferredFiles { files, bytes, limit }) => {
+                    self.deferred = Some(id);
+                    self.set_transfer(self.waiting(id, files, bytes, limit));
+                }
                 Err(_) if publication.provider_unavailable => {}
                 Err(error) => self.record(
                     id.origin,
@@ -1075,6 +1126,15 @@ impl Task {
                     },
                 ),
             }
+            // The files were not copied. The offer stays current, so the user
+            // can accept it from the tray until it is replaced.
+            if let Some((files, bytes, limit)) = publication.deferred {
+                self.deferred = Some(id);
+                self.set_transfer(self.waiting(id, files, bytes, limit));
+            }
+        }
+        if self.accepted == Some(id) {
+            self.accepted = None;
         }
         if publication.provider_unavailable && ticket.valid.load(Ordering::Acquire) && self.may_write(id) {
             self.provider_retry = Some(id);
@@ -1092,7 +1152,28 @@ impl Task {
             self.enqueue_native_write(next, spec);
         }
     }
+    /// The record of a selection that waits for an accept before it is copied.
+    fn waiting(&self, id: ClipId, files: usize, bytes: u64, limit: u64) -> Option<FileTransferStatus> {
+        let mut status = self.status(id, FileTransferPhase::Waiting, None)?;
+        status.done = 0;
+        status.files_done = 0;
+        status.files = files;
+        status.total = bytes;
+        status.message = Some(format!("超过直接粘贴上限 {limit} 字节，等待接收"));
+        Some(status)
+    }
+    fn copying(&self, id: ClipId, done: u64, total: u64) {
+        let Some(mut status) = self.status(id, FileTransferPhase::Downloading, None) else {
+            return;
+        };
+        status.done = done;
+        if total > 0 {
+            status.total = total;
+        }
+        self.set_transfer(Some(status));
+    }
     fn written(&mut self, id: ClipId, count: u64) {
+        self.deferred = self.deferred.filter(|waiting| *waiting != id);
         self.observed = count;
         self.last_write = Some(count);
         self.echo_base = None;
@@ -1128,6 +1209,17 @@ impl Task {
         };
         if spec.files.is_empty() {
             self.fetch_requested = None;
+            return;
+        }
+        // A selection held back by the direct-paste limit is published only
+        // on request, whatever its size.
+        if self.deferred.take() == Some(id) {
+            self.fetch_requested = None;
+            self.accepted = Some(id);
+            if let Some(status) = self.status(id, FileTransferPhase::Pending, None) {
+                self.set_transfer(Some(status));
+            }
+            self.enqueue_native_write(id, spec);
             return;
         }
         let Some((_, remote)) = self
@@ -1205,6 +1297,8 @@ impl Task {
         self.cancel_native_write();
         self.fetch_requested = None;
         self.provider_retry = None;
+        self.deferred = None;
+        self.accepted = None;
         self.cancelled = None;
         self.remote_scope = None;
         self.native_source = None;

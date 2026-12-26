@@ -35,6 +35,7 @@ pub(crate) fn start_link_runtime(
             config.settings.clipboard.unwrap_or_else(default_settings),
         )
     };
+    oink_clipboard::set_direct_paste_limit_mb(settings.direct_paste_limit_mb);
     // The owner's decision, not its publication (see `ClipHandle::config_state_changed`).
     let paused = node.fully_paused();
     let data_dir = node.cache_dir();
@@ -110,6 +111,8 @@ pub(crate) fn start_link_runtime(
         cancelled: None,
         provider_retry: None,
         fetch_requested: None,
+        deferred: None,
+        accepted: None,
         native_write: None,
         queued_write: None,
         identity: None,
@@ -238,7 +241,8 @@ impl Task {
                         self.reconfigure();
                     },
                     Some(Input::FetchFiles)=>self.fetch(),
-                    Some(Input::CancelFiles)=>{self.cancel_native_write();self.fetch_requested=None;self.cancelled=self.current_id();if let Some(mut status)=handle.transfer(){status.phase=FileTransferPhase::Cancelled;self.set_transfer(Some(status));}},
+                    Some(Input::CancelFiles)=>{self.cancel_native_write();self.fetch_requested=None;self.deferred=None;self.accepted=None;self.cancelled=self.current_id();if let Some(mut status)=handle.transfer(){status.phase=FileTransferPhase::Cancelled;self.set_transfer(Some(status));}},
+                    Some(Input::Copying{id,done,total})=>self.copying(id,done,total),
                     #[cfg(target_os = "macos")]
                     Some(Input::FileProviderAvailable)=>if self.active()&&self.provider_retry.is_some()&& let Some(offer)=self.ordering.current().cloned(){self.apply(offer);},
                     Some(Input::Progress(id,batch,value))=>self.progress(id,batch,value),

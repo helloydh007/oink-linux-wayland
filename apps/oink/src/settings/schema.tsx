@@ -195,6 +195,7 @@ export const SECTIONS: SectionMeta[] = [
             { id: 'clipReceive', get label() { return tr('接收其它设备复制的内容'); }, get desc() { return tr('在其它设备上复制的内容，可以在本机粘贴'); } },
             { id: 'clipSend', get label() { return tr('同步复制的内容给其它设备'); }, get desc() { return tr('本机复制的内容，可以在其它设备上粘贴'); } },
             { id: 'clipDedupe', get label() { return tr('剪贴板内容去重'); }, get desc() { return tr('连续复制相同内容时，只会同步一次，可避免与其它同步工具产生冲突'); }, get keywords() { return tr('去重 重复 同步工具 冲突 回环'); } },
+            { id: 'clipDirectPaste', get label() { return tr('直接粘贴上限'); }, get desc() { return tr('不超过此大小的文件会自动下载，可直接粘贴；超过的先不下载，在托盘菜单里选择是否接收'); }, get keywords() { return tr('直接 粘贴 上限 大小 文件 接收 托盘'); } },
             {id:'receivedFiles',get label(){return tr('收到的文件');},get desc(){return tr('从其它设备粘贴或拖拽到本机的文件');},get keywords(){return tr('收到 接收 文件 文件夹 粘贴 拖拽 管理 删除 空间 Finder Explorer');}},
             {id:'receivedCleanup',get label(){return tr('自动清理收到的文件');},get desc(){return tr('释放磁盘空间。仍在原设备上的文件可以再次下载，其他文件会被删除');},get keywords(){return tr('自动 清理 收到 文件 7天 30天 从不');}},
             { id: 'cache', get label() {

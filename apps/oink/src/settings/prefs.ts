@@ -63,6 +63,8 @@ export interface Prefs {
     clipSend: boolean;
     clipDedupe: boolean;
     removeDsStore: boolean;
+    /** Received file size (MiB as text) pasted without asking; Linux only. */
+    clipDirectPaste: string;
     audioEncodingQuality: 'smooth' | 'quality' | 'lossless';
     audioDevice: string;
     keepLocalPlayback: boolean;
@@ -103,6 +105,7 @@ export const DEFAULT_PREFS: Prefs = {
     clipSend: true,
     clipDedupe: true,
     removeDsStore: true,
+    clipDirectPaste: '200',
     audioEncodingQuality: 'quality',
     audioDevice: 'default',
     keepLocalPlayback: false,

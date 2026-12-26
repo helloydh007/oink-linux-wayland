@@ -41,6 +41,8 @@ tauri = { version = "~2.12.4", features = ["tray-icon", "image-png"] }
 
 [target.'cfg(not(any(target_os = "macos", windows)))'.dependencies]
 tauri = { version = "~2.12.4", features = ["image-png", "tray-icon"] }
+# 桌面通知走会话总线；ashpd 已经把同一版本带进依赖图。
+zbus = { version = "6.6", default-features = false, features = ["tokio", "proxy"] }
 
 [target.'cfg(any(target_os = "macos", windows))'.build-dependencies]
 tauri-build = { version = "~2.7.3", features = [] }

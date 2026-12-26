@@ -26,8 +26,9 @@ AppImage 依赖系统 WebKitGTK 与托盘库（不随 AppImage 打包）：
 - COSMIC 托盘图标显示在面板的 **Status Area** applet 中；如果面板没有该 applet，
   在面板设置里添加（或安装 `cosmic-applet-status-area`，Pop!_OS 默认已带）。
 
-Oink 的托盘菜单有“显示 Oink / 退出 Oink”。关闭主窗口不会退出，会留在托盘里
-继续共享；要彻底退出请用托盘菜单或应用内的退出按钮。
+Oink 的托盘菜单有“显示 Oink / 退出 Oink”；收到超过直接粘贴上限的文件选择时，
+还会临时出现“接收文件：N 个，大小”和“忽略这次文件”两项。关闭主窗口不会退出，
+会留在托盘里继续共享；要彻底退出请用托盘菜单或应用内的退出按钮。
 
 ### 2. 输入权限（必需，一次性）
 
@@ -122,10 +123,17 @@ docker exec oink-builder bash -c 'cd /src && cargo build -p oink-ui --features c
   `~/.cache/oink/clipboard-files/`，再以指向本地真实路径的 `text/uri-list`
   发布，所以文件管理器/文档编辑器粘贴到的是实际文件而不是源机器路径。
   复制的 PNG 文件还会同时以 `image/png` 提供，可直接粘进 Word/LibreOffice。
-  单次选择最多预取 8 GiB；超过上限或传输失败时不会发布残缺的选择，日志里会
-  给出 `exceeds the size cap` / `could not be materialized` 警告。布局页右上角
+  **直接粘贴上限**默认 200 MB（设置 → 剪贴板 → 直接粘贴上限，可选 50 MB 到 8 GB）：
+  不超过上限的文件选择会自动下载并可直接粘贴；超过上限时不会下载，只发一条桌面
+  通知并在托盘菜单里出现“接收文件 / 忽略这次文件”，选择“接收文件”后才开始传输，
+  选择“忽略”则丢弃这次选择。同一选择里的文本/图片不受影响，照常到达。单次选择最多
+  预取 8 GiB；超过上限或传输失败时不会发布残缺的选择，日志里会给出
+  `exceeds the size cap` / `could not be materialized` 警告。接收缓存会自动清理：
+  保留最近 4 个选择、总量约 2 GiB、最多 32 个目录，10 分钟内的选择不清理，当前
+  选择始终保留；旧版本遗留的缓存会在下次写入时被清掉。布局页右上角
   另有“刷新布局”按钮，可手动重新拉取组内当前排列。
-- **托盘/菜单**：托盘提供图标与“显示 / 退出”菜单，没有 macOS/Windows 的完整原生菜单；
+- **托盘/菜单**：托盘提供图标与“显示 Oink / 退出 Oink”菜单（有等待接收的文件选择时
+  另有“接收文件 / 忽略这次文件”），没有 macOS/Windows 的完整原生菜单；
   COSMIC 需要在面板添加 Status Area applet 才能看到托盘图标。
 - **原生显示器写入**：布局同步只读；不会替用户修改 KWin/COSMIC 的显示器配置。
 - **自动更新**：更新通道仍只面向 macOS/Windows。
@@ -144,5 +152,12 @@ docker exec oink-builder bash -c 'cd /src && cargo build -p oink-ui --features c
   `wl-clipboard-rs` 的 `watch` + `copy_multi`，一次发布会提供全部可用 MIME。
 - 显示后端在 `crates/oink-display/src/linux/`：各桌面工具输出统一成
   `DisplayInfo`，变化用轮询。
+- 直接粘贴上限与接收缓存在 `crates/oink-clipboard/src/linux/clipboard_files.rs`：
+  超过上限的发布返回 `DeferredFiles`，agent 记下等待状态并让同一选择的非文件部分
+  照常发布；托盘“接收文件”复用已有的显式拉取路径，接收缓存按最近使用与总量预算清理。
+- 内存与泄漏防护：主窗口隐藏 2 分钟后把页面切到 `about:blank` 释放 WebKit 内存，
+  再次显示时恢复原地址；`xdg-open` 与后台子进程都有等待线程回收；显示器工具查询
+  有 5 秒超时和 4 MiB 输出上限；`evdev` 抓取失败只告警一次；pkexec 写标准输入失败
+  时仍会等待子进程退出。
 - Linux UI 外壳在 `apps/oink/src-tauri/src/linux.rs`；macOS/Windows 的
   `app.rs`/`shell.rs` 未改动。

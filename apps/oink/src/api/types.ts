@@ -230,6 +230,8 @@ export interface CacheDeviceClear { device: DeviceKey; result: { removed_bytes: 
 
 export interface ClipboardSettings {
   receive?: boolean; send?: boolean; remove_ds_store?: boolean; dedupe?: boolean;
+  /** Largest received selection, in MiB, downloaded without asking (Linux). */
+  direct_paste_limit_mb?: number;
   // Retained settings IPC fields; every format class is always enabled.
   text: true; rich_text: true; images: true; files: true; custom: true;
 }

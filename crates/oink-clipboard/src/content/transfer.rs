@@ -18,9 +18,15 @@ pub struct Registry(
 );
 
 const RETAINED_FILES: usize = 1024;
+/// Payload a retained generation may keep alive in memory. A native
+/// clipboard provider reports none, so only the count limits it; an
+/// in-memory provider would otherwise pin every past generation's bytes
+/// until a thousand newer copies retired it.
+const RETAINED_BYTES: u64 = 256 * 1024 * 1024;
 struct RetainedFile {
     _reference: Arc<namespace::local::Reference>,
     _source: Arc<Source>,
+    bytes: u64,
 }
 
 /// Opaque registration context for real on-disk clipboard files. Namespace
@@ -46,8 +52,17 @@ impl FileRetention {
             }
             table.push_back(RetainedFile {
                 _reference: reference,
+                bytes: source.provider.resident_bytes(),
                 _source: source,
             });
+            // Oldest first, never the generation just registered.
+            let mut total: u64 = table.iter().map(|file| file.bytes).sum();
+            while table.len() > 1 && total > RETAINED_BYTES {
+                let Some(retired) = table.pop_front() else {
+                    break;
+                };
+                total = total.saturating_sub(retired.bytes);
+            }
         }
         weak
     }

@@ -149,7 +149,37 @@ pub enum ClipboardError {
     FileProvider(FileProviderReason),
     #[error("系统调用失败：{0}")]
     Platform(String),
+    /// The received file selection is larger than the direct-paste limit and
+    /// nothing was downloaded. It stays offered until it is accepted, replaced
+    /// by a newer offer, or cancelled.
+    #[error("received files exceed the direct-paste limit: {bytes} bytes > {limit}")]
+    DeferredFiles {
+        files: usize,
+        bytes: u64,
+        limit: u64,
+    },
 }
+
+/// Largest received file selection that is copied without asking, in bytes.
+/// See [`policy::Settings::direct_paste_limit_mb`].
+static DIRECT_PASTE_LIMIT_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new((policy::DIRECT_PASTE_LIMIT_MB as u64) * 1024 * 1024);
+
+/// Set the direct-paste limit for received file selections. Values are clamped
+/// to 1 MiB..=8 GiB; lazy-file platforms never consult it.
+pub fn set_direct_paste_limit_mb(mb: u32) {
+    DIRECT_PASTE_LIMIT_BYTES.store(
+        1024 * 1024 * u64::from(mb.clamp(1, 8 * 1024)),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+/// The direct-paste limit in bytes.
+pub fn direct_paste_limit_bytes() -> u64 {
+    DIRECT_PASTE_LIMIT_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Reports `(copied, total)` bytes while a received file selection is copied
+/// into the local cache. Called from a platform worker, never the UI thread.
+pub type FileProgress = Arc<dyn Fn(u64, u64) + Send + Sync>;
 
 /// 剪贴板变化回调，可能在任意线程调用。
 pub type ChangeHandler = Arc<dyn Fn() + Send + Sync>;
@@ -271,6 +301,23 @@ pub trait ClipboardBackend: Send + Sync {
     ) -> Result<u64, ClipboardError> {
         current().map_err(|_| ClipboardError::Busy)?;
         self.write_native_guarded(spec, guard)
+    }
+    /// Publish a received file selection on a platform that must copy the
+    /// whole selection before it can be pasted. `explicit` accepts a selection
+    /// larger than the direct-paste limit; without it such a selection fails
+    /// with [`ClipboardError::DeferredFiles`] and nothing is downloaded.
+    /// `progress` receives copied and total bytes. Platforms whose file
+    /// provider is lazy never download here and keep the default.
+    fn write_native_accepted(
+        &self,
+        spec: NativeSpec,
+        guard: content::ReaderGuard,
+        current: content::ReaderGuard,
+        explicit: bool,
+        progress: FileProgress,
+    ) -> Result<u64, ClipboardError> {
+        let _ = (explicit, progress);
+        self.write_native_cancellable(spec, guard, current)
     }
     /// 一次性写入多种表示形式，透传原始隐私标记（无显式标记时用旧 `sensitivity`），返回写入后的变化计数
     /// （同步逻辑用它识别「这次变化是自己写的」，防止回环）。

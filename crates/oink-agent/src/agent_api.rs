@@ -362,10 +362,12 @@ fn install_linux_input_permissions() -> ApiResult<()> {
         .map_err(|error| ApiError::Internal {
             message: format!("pkexec unavailable: {error}"),
         })?;
+    // A failed write still falls through to `wait`: pkexec must not be left
+    // behind as a zombie, and the rule check below reports the failure.
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(RULE.as_bytes()).map_err(|error| ApiError::Internal {
-            message: error.to_string(),
-        })?;
+        if let Err(error) = stdin.write_all(RULE.as_bytes()) {
+            tracing::warn!(%error, "could not pipe the udev rule to pkexec");
+        }
     }
     let status = child.wait().map_err(|error| ApiError::Internal {
         message: error.to_string(),

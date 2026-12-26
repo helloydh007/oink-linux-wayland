@@ -108,7 +108,9 @@ export function SettingsPage({ open, platform, api, capsIme, query, jump, onActi
     // This device's own system-arrangement preference; hidden where the owner cannot write it at all.
     const arrangement = agentState.layoutProfiles?.devices.find(d => d.device === agentState.overview?.this_device.id);
     const [syncPending, setSyncPending] = useState(false);
+    // Direct paste is a Linux shell path: its tray owns the receive decision.
     const applicable = (item: ItemMeta) => (item.id !== 'perm-network' || perms.network !== 'not_required')
+        && (item.id !== 'clipDirectPaste' || agentState.boot?.platform === 'linux')
         && (!['syncSystemArrangement', 'disableHiddenDisplays'].includes(item.id) || arrangement?.availability !== 'unsupported');
     const contactsAvailable = agentState.input?.contacts_injection_available === true;
     const setSync = async (enabled: boolean, label: string, hiddenDisplays = false) => {
@@ -347,6 +349,13 @@ export function SettingsPage({ open, platform, api, capsIme, query, jump, onActi
             }
             case 'manageLayouts':
                 return { node: layoutProfiles ?? null, stack: true };
+            case 'clipDirectPaste': {
+                // Sizes in MiB; a value set by hand stays selectable.
+                const sizes = [50, 200, 500, 1024, 4096, 8192];
+                const current = Number(prefs.clipDirectPaste);
+                const options = sizes.includes(current) ? sizes : [current, ...sizes];
+                return { node: <Select size="sm" aria-label={label} value={prefs.clipDirectPaste} onChange={value => set('clipDirectPaste', String(value))} options={options.map(size => ({ value: String(size), label: size >= 1024 ? `${size / 1024} GB` : `${size} MB` }))}/> };
+            }
             case 'receivedFiles': return {node:<>
                 <span className="setp__size">{received ? `${received.incomplete ? '≥ ' : ''}${formatSize(received.materialized_bytes)}` : '—'}</span>
                 <Button size="sm" leading={<Icon name="folder"/>} onClick={openReceived}>{tr('管理')}</Button>
